@@ -1,0 +1,496 @@
+// Buffer B -- the scene, raytraced, in linear light (no tone map): the fountain, sparks as
+// glowing points; alpha = the light of the flashes only (strobes, pops), for Buffer C.
+// iChannel0 = Buffer A (view offset, curve and spark tables). Options: top of the Common tab
+
+vec2 mouse() { return texelFetch( STATE, TX_OFFSET, 0 ).xy; }
+
+// a soft limit: x unchanged up to the knee k, then easing into m (tanh: no corner in the motion)
+float softCap( float x, float k, float m ) { return x <= k ? x : k + ( m - k )*tanh( ( x - k )/( m - k ) ); }
+
+// orbit around ( 0, ty, 0 ) from the shot plus the drag offset, angles in turns: the yaw free, the pitch
+// (Buffer A holds it between the floor and straight overhead) eased below PITCH_MAX from PITCH_MAX/2 on,
+// so the fountain is never seen fully from the top; up is the orbit's own tangent
+void orbit( vec2 off, float yaw, float pitch, float dist, float ty, out vec3 ro, out vec3 fw, out vec3 up )
+    { float y = ( yaw - off.x*dragTURNS )*tau,
+            p = softCap( pitch - off.y*dragTURNS, .5*PITCH_MAX, PITCH_MAX )*tau;
+    vec3 d = vec3( cos( p )*sin( y ), sin( p ), cos( p )*cos( y ) );
+    ro = vec3( camTARGET.x, ty, camTARGET.z ) + dist*d;
+    fw = -d;
+    up = vec3( -sin( p )*sin( y ), cos( p ), -sin( p )*cos( y ) ); }
+
+/// fire colour -- Shane's blackbody palette
+vec3 palFireBlackbody( float i, float tMin, float tMax, float exposure )
+    { float K = tMin + ( tMax - tMin )*clamp( i, 0., 1. );
+    vec3 L = vec3( 7.4, 5.6, 4.4 );
+    L = pow( L, vec3( 5. ) )*( exp( 1.43876719683e5/( K*L ) ) - 1. );
+    return 1. - exp( -exposure/L ); }
+float palFireExposure( float tMax, float target )
+    { float Lr = pow( 7.4, 5. )*( exp( 1.43876719683e5/( tMax*7.4 ) ) - 1. );
+    return -Lr*log( 1. - target ); }
+
+/// sparks
+
+// where on its path a spark of age a is: the arc it is on as (r0, y0, h, u) -- position after s more
+// seconds = ( r0 + h s, y0 + ( u - g s/2 ) s ) -- n = 0 flight, 1..BOUNCES hop, BOUNCES + 1 rest,
+// and the age the arc began
+vec4 arcAt( float a, float vh, float vv, float vy, float aL, float e, float f, out float n, out float a0 )
+    { if ( a < aL ) { n = 0.; a0 = 0.; return vec4( 0., 0., vh, vv ); }
+    float q = ( a - aL )*( 1. - e )*GRAV/( 2.*vy*e );
+    n = q < 1. ? min( 1. + floor( log( 1. - q )/log( e ) ), float( BOUNCES ) + 1. ) : float( BOUNCES ) + 1.;
+    a0 = hopAge( n, vy, aL, e );
+    float r0 = hopR( n, vh, vy, aL, e, f );
+    return n > float( BOUNCES ) ? vec4( r0, FLOOR, 0., 0. )
+                                : vec4( r0, FLOOR, vh*pow( f, n )*HOP_STRETCH, vy*pow( e, n ) ); }
+
+// linear radiance of a spark at relative age h (0 = launch, 1 = rest): white-hot to orange-red
+// (the ramp stops at ~2200 K: lower, three-wavelength Planck goes black, not dark red)
+// pyrotechnic star colours, set by eye from photographs (strontium red, barium green, copper blue,
+// strontium + copper purple): saturated, each of luminance .7 in linear light
+vec3 starCol( float i )
+    { vec3 c = i < .5 ? vec3( 1., .06, .03 ) : i < 1.5 ? vec3( .25, 1., .12 ) : i < 2.5 ? vec3( .1, .28, 1. ) : vec3( .68, .1, 1. );
+    return .7*c/dot( c, vec3( .2126, .7152, .0722 ) ); }
+
+vec3 sparkCol( float h )
+    { vec3 c = palFireBlackbody( 1. - .65*clamp( h, 0., 1. ), 1500., 3400., palFireExposure( 3400., .97 ) );
+    return pow( c, vec3( 2.2 ) )*EMIT; }
+
+// One launch slot j of a curve (A, B: curveCalc; e, f: its bounce, aRest: when its sparks rest;
+// seed: its hash). The slot's spark flies the curve's path in its own plane -- the curve's, turned
+// by up to SCATTER sectors (with SCATTER_V also its own speeds) -- and slides up to SKID after its
+// last hop. It is a comet: the chord of the path it flew in the last STREAK seconds (within its arc),
+// the head in full light, the tail dimming behind it (STREAK_FADE); a Gaussian core of width s around
+// the ray's closest approach -- sparkCORE, or 0.6 pixel when that is smaller -- carrying the light of
+// a ball of radius sparkR. A core of at least 0.6 px never flickers: no edge to anti-alias.
+// The caller searches one arc at a time: sel (0 flight, 1..BOUNCES hop, BOUNCES + 1 rest), its start
+// (radius, height, speeds) and its ages [aA, aE). A spark is lit on the arc it is on, so only once.
+void sparkOne( vec3 ro, vec3 rd, float px, float t0, float tMax, uint seed, int row, float j,
+               vec4 A, vec4 B, float e, float f, float sel, vec4 arc, float aA, float aE,
+               float aRest, float lifeMax, inout vec4 acc )
+    { float dt = B.z, a0 = T - B.x - j*dt;                    // age without the jitter (+-0.3 slot)
+    if ( a0 + .3*dt <= 0. || a0 - .3*dt >= lifeMax ) return; // not launched yet / gone: no hash
+    // one hash, four bytes: keep, launch jitter, turn, slide (1/256 steps are plenty for all four)
+    uint hs = hsh( seed + uint( int( j ) )*0x9e3779b9u );
+    vec4 h = ( vec4( uvec4( hs, hs >> 8, hs >> 16, hs >> 24 ) & 255u ) + .5 )*( 1./256. );
+    float a = a0 - .6*( h.y - .5 )*dt;
+    if ( a <= 0. ) return;
+    float n = sel, aa0 = aA, aRs = aRest, aLs = B.y;          // aLs: its landing age
+    if ( SCATTER_V > 0. )
+        { // its own speeds, its own path: the arc it is on, recomputed (the search covered the spread)
+        uint h2 = hsh( hs ^ 0x68e31da4u );
+        vec2 g = ( vec2( uvec2( h2, h2 >> 8 ) & 255u ) + .5 )*( 1./256. );
+        float vh = A.z*( 1. + SCATTER_V*( 2.*g.x - 1. ) ), vv = A.w*( 1. + SCATTER_V*( 2.*g.y - 1. ) ),
+              vy = sqrt( vv*vv - 2.*GRAV*FLOOR ), aL = ( vv + vy )/GRAV;
+        aRs = hopAge( float( BOUNCES ) + 1., vy, aL, e ); aLs = aL;
+        if ( a >= aRs + ( EMBERS == 1 ? EMBER_TIME : 0. ) ) return;
+        arc = arcAt( a, vh, vv, vy, aL, e, f, n, aa0 );
+        if ( n != sel ) return; }                             // another arc's search lights it
+    else if ( a < aA || a >= aE ) return;                     // the curve's own arcs: on another one
+    // what it is -- the spark table of Buffer A (its kind, colour, star, pop): one texel per launch slot,
+    // worked out once a frame instead of in every pixel the spark might light
+    vec4 rec = texelFetch( STATE, ivec2( int( mod( j, float( RING ) ) ), row ), 0 );
+    if ( rec.x != j + .5 ) return;                            // a launch slot without a spark
+    int code = int( rec.z );
+    float wB = rec.y, kind = float( code & 7 ), ci = float( ( code >> 3 ) & 3 ),
+          kz = ( float( code >> 9 ) + .5 )*( 1./256. );       // a strobe's phase
+    bool fm = ( code & 32 ) != 0, blu = ( code & 64 ) != 0, grn = ( code & 128 ) != 0, bp = blu && fm;
+    vec3 gc = GREEN_COL/max( dot( GREEN_COL, vec3( .2126, .7152, .0722 ) ), .02 );   // luminance 1
+    float nP = bp ? float( BLUE_POPS ) : 1., gP = BLUE_GAP*aLs, popA = aLs*rec.w;
+    if ( kind > 1.5 && n > .5 ) return;                       // stars, crackle and strobes never land
+    if ( kind > 2.5 && kind < 3.5 && a > popA + ( nP - 1. )*gP + CRACKLE_TIME ) return;   // popped: gone
+    if ( kind > 4.5 && a > popA + POP_TIME ) return;
+    if ( n > float( BOUNCES ) ) arc.x += SKID*h.w;            // an ember: slid on after its last hop
+    float th = SCATTER*( 2.*h.z - 1. )*tau/SECTORS;          // the spark's plane: the curve's, turned
+    vec2 dir = A.xy*cos( th ) + vec2( -A.y, A.x )*sin( th );
+    float s1 = a - aa0, s0 = max( s1 - ( kind > 3.5 && kind < 4.5 ? 0. : kind > 1.5 && kind < 2.5 || kind > 4.5 ? .35*STREAK : STREAK ), 0. );   // on its arc
+    vec2 q1 = vec2( arc.x + arc.z*s1, arc.y + ( arc.w - .5*GRAV*s1 )*s1 ),
+         q0 = vec2( arc.x + arc.z*s0, arc.y + ( arc.w - .5*GRAV*s0 )*s0 );
+    vec3 P1 = vec3( dir.x*q1.x, q1.y, dir.y*q1.x ), P0 = vec3( dir.x*q0.x, q0.y, dir.y*q0.x );
+    // the ray's closest approach to the segment P0 P1 (closed form, then clamped to the segment)
+    vec3 v = P1 - P0, w0 = ro - P0;
+    float vv2 = dot( v, v ), b = dot( rd, v ), dd = dot( rd, w0 ),
+          sg = vv2 > 1e-10 ? clamp( ( dot( v, w0 ) - dd*b )/max( vv2 - b*b, 1e-10 ), 0., 1. ) : 1.,   // 1 = the head
+          tc = sg*b - dd;
+    if ( tc < t0 || tc > tMax ) return;                         // behind the camera / the volcano
+    vec3 df = w0 + tc*rd - sg*v;
+    float s = max( sparkCORE, .6*px*tc ), w = dot( df, df )/( s*s );
+    if ( w > 9. ) return;                                       // beyond 3 core widths: nothing
+    // light: a streak spreads the spark's light over its length; at an impact it flares (and is
+    // hotter for that moment); an ember cools away; without embers a spark fades before it rests
+    // afterglow: the streak's point nearest the ray was passed ago seconds before the head, its light
+    // has fallen to gl. The whole streak carries the spark's light: its length counts weighted by that
+    // fall-off (lw = the mean of gl over the streak), so a fading tail leaves the head brighter
+    float T1 = s1 - s0, ago = ( 1. - sg )*T1, F = max( STREAK_FADE, 1e-4 ),
+          gl = STREAK_FADE > 0. ? exp( -ago/F ) : 1.,
+          lw = STREAK_FADE > 0. && T1 > 1e-5 ? F/T1*( 1. - exp( -T1/F ) ) : 1.,
+          heat = 1. - ( 1. - clamp( a/aRs, 0., 1. ) )*( .4 + .6*gl ),   // the tail redder
+          fl = n > .5 && n < float( BOUNCES ) + .5 ? exp( -s1/IMPACT_TIME ) : 0.,
+          br = gl/( 1. + lw*sqrt( vv2 )/( 1.77*s ) )*smoothstep( .5*camCLIP, camCLIP, tc );   // too near the lens: out
+    if ( n > float( BOUNCES ) + .5 )
+        { float k = 1. - s1/EMBER_TIME; br *= EMBER*k*k; heat = 1.; }
+#if EMBERS == 0
+    else br *= clamp( ( aRs - a )/FADE, 0., 1. );
+#endif
+    // on the ground it cools fast: from its first impact on, its light (later flares too) falls by e
+    // every GROUND_COOL seconds, and it turns redder with it
+    if ( GROUND_COOL > 0. && n > .5 )
+        { float c = exp( -( a - aLs )/max( GROUND_COOL, 1e-3 ) ); br *= c; heat = 1. - ( 1. - heat )*c; }
+    // its colour: gold cools along the blackbody ramp, silver (titanium) stays white-hot, a star keeps
+    // its colour and burns out towards the landing, a crackling spark is dim gold until it pops white,
+    // a strobe blinks, a popping star flashes in its own colour, paled a little by the heat, and is
+    // gone; all brightest in the middle of the burn. fls: the share of its light that is a flash -- it
+    // goes to the alpha channel, where Buffer C finds the flashes for their lens-flare stars
+    vec3 col = kind > .5 && kind < 1.5 ? 1.3*sparkCol( .2*heat - .5*fl ) : sparkCol( heat - .5*fl );
+    float fls = 0.;
+    if ( kind > 1.5 && kind < 2.5 || kind > 4.5 ) col = starCol( ci )*EMIT*STAR_GLOW*( 1. - smoothstep( .75, 1., a/aLs ) );
+    if ( kind > 2.5 && kind < 3.5 )
+        { float p = a - popA;
+        if ( bp && p > 0. ) p = mod( p, gP );                 // the blue ones: pop after pop
+        vec3 pc = vec3( 1., .92, .75 );                        // a white pop; in the blue stage a blue one,
+        if ( blu && fm )                                       //   as bright (luminance) as the white
+            { pc = ( code & 256 ) != 0 ? BLUE_A : BLUE_B;
+            pc *= .93/max( dot( pc, vec3( .2126, .7152, .0722 ) ), .02 ); }
+        if ( grn ) pc = .93*gc;
+        bool on = p >= 0. && p < CRACKLE_TIME;
+        col = on ? pc*EMIT*CRACKLE_FLASH*( 1. - p/CRACKLE_TIME ) : .5*sparkCol( heat );
+        fls = on ? 1. : 0.; }
+    if ( kind > 3.5 && kind < 4.5 )
+        { fls = step( fract( T*STROBE_HZ + kz ), .3 ); col = starCol( ci )*EMIT*STAR_GLOW*1.5*fls; }
+    if ( kind > 4.5 && a >= popA )
+        { float p = 1. - ( a - popA )/POP_TIME;
+        col = mix( grn ? .7*gc : starCol( ci ), vec3( 1. ), .2 )*EMIT*POP_FLASH*p*p; fls = 1.; }
+    vec3 c = col*( 1. + IMPACT_FLASH*fl )*br*mix( .75, 1.25, wB )*( sparkR*sparkR/( s*s ) )*exp( -w );
+    acc += vec4( c, fm ? fls*dot( c, vec3( .2126, .7152, .0722 ) ) : 0. ); }   // only marked flashes get a star
+
+// Lower bound of how close the ray comes to the parabola y = Y + u s - g s^2/2, r = R + h s (one arc,
+// in the curve's plane, ray r(t) = r0 + r1 t, y(t) = ro.y + rd.y t) over t in [ua, ub]: the smallest
+// height gap |f| there, over the steepest slope -- the arc lies under its tangents. qf = f's
+// coefficients (q2, q1, q0) and sqrt( 1 + steepest slope^2 ).
+float arcGap( vec3 ro, vec3 rd, float r0, float r1, vec4 arc, float ua, float ub, out vec4 qf )
+    { float al = ( r0 - arc.x )/arc.z, be = r1/arc.z,         // the arc's own time at the ray's r
+          q2 = .5*GRAV*be*be, q1 = rd.y - arc.w*be + GRAV*al*be, q0 = ro.y - arc.y - arc.w*al + .5*GRAV*al*al,
+          fa = ( q2*ua + q1 )*ua + q0, fb = ( q2*ub + q1 )*ub + q0,
+          fm = fa*fb <= 0. ? 0. : min( abs( fa ), abs( fb ) );
+    if ( q2 > 1e-6 )
+        { float v = -q1/( 2.*q2 );
+        if ( fm > 0. && v > ua && v < ub ) { float fv = ( q2*v + q1 )*v + q0; fm = fv*fa <= 0. ? 0. : min( fm, abs( fv ) ); } }
+    float slo = ( min( r0 + r1*ua, r0 + r1*ub ) - arc.x )/arc.z, shi = ( max( r0 + r1*ua, r0 + r1*ub ) - arc.x )/arc.z,
+          sm = max( abs( arc.w - GRAV*slo ), abs( arc.w - GRAV*shi ) )/arc.z;
+    qf = vec4( q2, q1, q0, sqrt( 1. + sm*sm ) );
+    return fm/qf.w; }
+
+// The most slots one search can need, from the options (SPACING .055 needs about twice v2's): an
+// arc's whole age span over the shortest launch interval -- the flight lasts longest, the ember
+// box spans EMBER_TIME; the reference looks at a whole life (flight, every hop, the ember)
+#ifdef REF_ALL_SLOTS
+const int SLOT_LOOP = int( ( aRHI*( 1. + 1.2*SCATTER_V ) + EMBER_TIME )/dtLO ) + 5;
+#else
+const int SLOT_LOOP = int( max( aLHI*( 1. + 2.2*SCATTER_V ), EMBER_TIME + 2.2*SCATTER_V*aRHI )/dtLO ) + 3;
+#endif
+// The launch slots whose sparks can be on one parabola arc of the curve within reach of the ray:
+// arc = start radius, height, speeds in the curve's plane, ages [aA, aE); the ray r = r0 + r1 t in
+// that plane, crossing it at tq (nd: its sideways speed), inside the wedge [wlo, whi]. The stretch
+// of the ray inside the arc's tube -> the ages there -> the slots. Returns ( first slot, count ).
+vec2 arcSlots( vec3 ro, vec3 rd, float r0, float r1, float tq, float nd, float wlo, float whi,
+               float t0, float tMax, float reach, float thM, float sv, vec4 arc, float aA, float aE,
+               float ph, float dt, bool hop )
+    { float rE = arc.x + arc.z*( aE - aA ),                    // where the arc ends
+            Wn = ( reach + sv*aE + rE*thM )/abs( nd ),
+            wa = max( max( tq - Wn, wlo ), t0 ), wb = min( min( tq + Wn, whi ), tMax );
+    if ( wa >= wb ) return vec2( 0. );
+    vec4 qf;
+    float ra0 = r0 + r1*wa, rb0 = r0 + r1*wb, rmax = max( ra0, rb0 ),
+          aw = hop ? aE : clamp( rmax/( arc.z*( 1. - SCATTER_V ) ), 0., aE ),
+          tube = reach + sv*aw + .5*rE*thM*thM;               // in the plane: speed scatter + the turn's tilt
+    // a hop is a low, short arc: the ray stays above its top or beside its ends -> nothing
+    if ( rmax < arc.x - tube || min( ra0, rb0 ) > rE + tube
+      || ( hop && min( ro.y + rd.y*wa, ro.y + rd.y*wb ) > arc.y + arc.w*arc.w/( 2.*GRAV ) + tube ) ) return vec2( 0. );
+    if ( arcGap( ro, rd, r0, r1, arc, wa, wb, qf ) >= tube ) return vec2( 0. );
+    // the stretch where |f| <= tube sqrt( 1 + s^2 ): f - c <= 0 between its roots
+    float c = tube*qf.w, ta = wa, tb = wb;
+    if ( qf.x > 1e-6 )
+        { float D = qf.y*qf.y - 4.*qf.x*( qf.z - c ), v = -qf.y/( 2.*qf.x ), sq = sqrt( max( D, 0. ) )/( 2.*qf.x );
+        ta = max( wa, v - sq ); tb = min( wb, v + sq ); }
+    else if ( abs( qf.y ) > 1e-6 )
+        { float tz = ( c - qf.z )/qf.y;
+        if ( qf.y > 0. ) tb = min( wb, tz ); else ta = max( wa, tz ); }
+    if ( ta > tb ) return vec2( 0. );
+    // slots: age = aA + ( r - R )/h over that stretch, widened by a core's reach (a slow hop turns it
+    // into a long age) and the streak trailing behind, but only the arc's own ages [aA, aE] -- a hop
+    // lasts a fraction of a second; +- the speed scatter's age spread. Then u = ( T - phase - age )/
+    // interval, +- the launch jitter (0.3 slot): the whole slots inside that, ceil below, floor above.
+    float ra = clamp( r0 + r1*ta, arc.x, rE ), rb = clamp( r0 + r1*tb, arc.x, rE ),
+          sa = 1.1*SCATTER_V*aw, rka = ( reach + .5*rE*thM*thM )/arc.z,
+          gLo = max( aA + ( min( ra, rb ) - arc.x )/arc.z - rka, aA ) - sa,          // youngest that lights here
+          gHi = min( aA + ( max( ra, rb ) - arc.x )/arc.z + rka + STREAK, aE ) + sa,  // oldest
+          j0 = ceil( ( T - ph - gHi )/dt - .301 );
+    return vec2( j0, clamp( floor( ( T - ph - gLo )/dt + .301 ) - j0 + 1., 0., float( SLOT_LOOP ) ) ); }
+
+// The curve of sector k in layer L, crossed by the ray. Its own path guides the search: flight arc,
+// BOUNCES hop arcs, rest point. A spark flies that path in a plane turned by up to SCATTER sectors
+// (out of the curve's plane by up to r sin th: inside the wedge of the turned planes), with
+// SCATTER_V also off it in the plane (the search tube). Per arc: the stretch of the ray inside the
+// arc's tube -> the launch slots whose sparks can be on that arc there (age spread of the speed
+// scatter, the streak, the jitter, a core's reach). The rest point: a small box (slide + reach).
+void sparkCurve( vec3 ro, vec3 rd, float px, float t0, float tMax, uint L, float k, inout vec4 acc )
+    { uint ku = uint( int( mod( k, SECTORS ) ) );
+    vec4 A = texelFetch( STATE, ivec2( 1 + int( ku ), 2*int( L ) ), 0 ),
+         B = texelFetch( STATE, ivec2( 1 + int( ku ), 2*int( L ) + 1 ), 0 ),
+         C = texelFetch( STATE, ivec2( 1 + int( ku ), 2*LAYERS + int( L ) ), 0 );
+    vec2 dir = A.xy, nrm = vec2( -dir.y, dir.x );
+    float nd = dot( rd.xz, nrm );
+    if ( abs( nd ) < 1e-5 ) return;                           // ray parallel to the plane
+    uint seed = hsh( ku*4u + L + 0x51ed27u );                // its sparks' hashes (hsh is one-to-one)
+    int row = TAB_Y + int( L )*int( SECTORS ) + int( ku );    // its row of the spark table
+    float e = C.x, f = C.y, aRest = C.z, rRest = C.w,       // its bounce, where and when its sparks rest
+          vh = A.z, vv = A.w, aL = B.y, dt = B.z, vy = B.w,
+          tq = -dot( ro.xz, nrm )/nd,                         // the crossing
+          r0 = dot( ro.xz, dir ), r1 = dot( rd.xz, dir ),
+          reach = 3.*max( sparkCORE, .6*px*tMax ) + .002 + GRAV*STREAK*STREAK/8.,   // a core's reach + the
+                                                              // sag of a streak's chord (a piece of the arc)
+          thM = sin( SCATTER*tau/SECTORS ),                   // the planes' turn
+          sv = SCATTER_V*sqrt( vh*vh + vv*vv ),               // in-plane deviation per second of age
+          lifeMax = aRest*( 1. + 1.2*SCATTER_V ) + ( EMBERS == 1 ? EMBER_TIME : 0. ),   // the longest a spark lives
+          W = ( reach + sv*aRest + ( rRest + SKID )*thM )/abs( nd );   // off the plane at most
+    // Every spark lies in the thin wedge between the curve's plane turned by -thM and +thM (on the
+    // curve's side of the axis). The two turned planes cut the ray at t1, t2. Two lines through the
+    // axis make two thin and two wide sectors: if the ray is in the thin one between t1 and t2, that
+    // is the stretch; if it is in a wide one there (a ray passing close by the axis), the thin wedge
+    // on the curve's side lies beyond one end. Often much shorter than the fixed window above.
+    float wlo = -1e9, whi = 1e9;
+    { float th = asin( thM );
+    vec2 n1 = -dir*sin( th ) + nrm*cos( th ), n2 = dir*sin( th ) + nrm*cos( th );
+    float d1 = dot( rd.xz, n1 ), d2 = dot( rd.xz, n2 ),
+          dm = min( abs( nd ), min( abs( d1 ), abs( d2 ) ) );
+    if ( dm > 1e-4 )
+        { float t1 = -dot( ro.xz, n1 )/d1, t2 = -dot( ro.xz, n2 )/d2,
+                tl = min( t1, t2 ), th2 = max( t1, t2 ), mg = ( reach + sv*aRest )/dm;
+        vec2 pm = ro.xz + rd.xz*.5*( tl + th2 );
+        if ( dot( pm, dir ) > 0. && abs( dot( pm, nrm ) ) <= thM*length( pm ) ) { wlo = tl - mg; whi = th2 + mg; }
+        else if ( dot( ro.xz + rd.xz*( tl - 1. ), dir ) > 0. ) whi = tl + mg;
+        else wlo = th2 - mg; } }
+    float ua = max( max( tq - W, wlo ), t0 ), ub = min( min( tq + W, whi ), tMax );
+#ifndef REF_ALL_SLOTS
+    if ( ua >= ub || max( r0 + r1*ua, r0 + r1*ub ) < -reach ) return;   // out of reach / the other half-plane
+#endif
+    // the flight arc: its own search and call site -- its start is a constant, so the hot path
+    // stays lean (the generic arc code of the ground below would slow every pixel down on Intel)
+    { vec2 js = arcSlots( ro, rd, r0, r1, tq, nd, wlo, whi, t0, tMax, reach, thM, sv,
+                          vec4( 0., 0., vh, vv ), 0., aL, B.x, dt, false );
+#ifdef REF_ALL_SLOTS
+    js = vec2( floor( ( T - lifeMax - B.x )/dt ) - 1., ceil( lifeMax/dt ) + 3. );   // every slot of a whole life
+#endif
+    for ( int i = 0; i < SLOT_LOOP; i++ )
+        { if ( float( i ) >= js.y ) break;
+        sparkOne( ro, rd, px, t0, tMax, seed, row, js.x + float( i ), A, B, e, f, 0., vec4( 0., 0., vh, vv ), 0., aL,
+                  aRest, lifeMax, acc ); } }
+#if BOUNCES + EMBERS > 0
+    // The hops and the rest point lie low, between the nearest landing and the farthest rest: a ray
+    // that stays above the first hop's height there (most crossings, high in the air) skips them.
+    float yA = ro.y + rd.y*ua, yB = ro.y + rd.y*ub, rA = r0 + r1*ua, rB = r0 + r1*ub;
+    bool low = min( yA, yB ) < FLOOR + pow( e*vy*( 1. + SCATTER_V ), 2. )/( 2.*GRAV ) + reach
+            && max( rA, rB ) > vh*aL*( 1. - SCATTER_V )*sqrt( 1. - thM*thM ) - reach && min( rA, rB ) < rRest + SKID + reach;
+#ifdef REF_ALL_SLOTS
+    low = true;
+#endif
+    int nLast = low ? BOUNCES + EMBERS : 0;
+    // the hops, the rest point -- one search each, one call site for all of them. The arcs follow
+    // from each other (the geometric series step by step, no pow): a hop starts where the last arc
+    // ended, with e times its vertical and f times its horizontal speed, and lasts 2 u/g.
+    float aS = aL, rS = vh*aL, hS = vh*f*HOP_STRETCH, uS = vy*e;   // the first hop's start
+    for ( int n = 1; n <= nLast; n++ )                         // a run-time count: the Intel driver
+        { float fn = float( n ), aA = aS;                      // would unroll a fixed one (slow compile)
+        vec4 arc = n <= BOUNCES ? vec4( rS, FLOOR, hS, uS ) : vec4( rS, FLOOR, 0., 0. );   // start radius, height, speeds
+        float aE = aS + ( n <= BOUNCES ? 2.*uS/GRAV : EMBER_TIME );
+        rS += hS*( aE - aA ); aS = aE; hS *= f; uS *= e;       // the next arc's start
+        vec2 js = vec2( 0. );
+        if ( n <= BOUNCES ) js = arcSlots( ro, rd, r0, r1, tq, nd, wlo, whi, t0, tMax, reach, thM, sv, arc, aA, aE, B.x, dt, true );
+        else
+            { // the rest point (+ slide): a small box in the plane -- ember slots of the last EMBER_TIME
+            float rl = arc.x*sqrt( 1. - thM*thM ) - reach, rh = arc.x + SKID + reach, Wr = ( reach + ( rh + reach )*thM )/abs( nd ),
+                  wa = max( max( tq - Wr, wlo ), t0 ), wb = min( min( tq + Wr, whi ), tMax );
+            vec2 sr = abs( r1 ) > 1e-6 ? vec2( ( rl - r0 )/r1, ( rh - r0 )/r1 ) : vec2( r0 > rl && r0 < rh ? -1e9 : 1e9, 1e9 ),
+                 sy = abs( rd.y ) > 1e-6 ? vec2( ( FLOOR - reach - ro.y )/rd.y, ( FLOOR + reach - ro.y )/rd.y ) : vec2( abs( ro.y - FLOOR ) < reach ? -1e9 : 1e9, 1e9 );
+            float za = max( max( wa, min( sr.x, sr.y ) ), min( sy.x, sy.y ) ), zb = min( min( wb, max( sr.x, sr.y ) ), max( sy.x, sy.y ) );
+            if ( za < zb )
+                { float uh = floor( ( T - aA*( 1. - SCATTER_V ) - B.x )/dt + .3 ), ul = ceil( ( T - lifeMax - B.x )/dt - .3 );
+                js.y = clamp( uh - ul + 1., 0., float( SLOT_LOOP ) ); js.x = uh - js.y + 1.; } }
+#ifdef REF_ALL_SLOTS
+        js = vec2( floor( ( T - lifeMax - B.x )/dt ) - 1., ceil( lifeMax/dt ) + 3. );
+#endif
+        for ( int i = 0; i < SLOT_LOOP; i++ )
+            { if ( float( i ) >= js.y ) break;
+            sparkOne( ro, rd, px, t0, tMax, seed, row, js.x + float( i ), A, B, e, f, fn, arc, aA, aE, aRest, lifeMax, acc ); } }
+#endif
+    }
+
+// all sector planes the ray crosses between t0 and tMax (seen from above its azimuth runs one
+// way); the points add up -- light, no occlusion between them. .a = the flashes' luminance
+vec4 sparks( vec3 ro, vec3 rd, float px, float t0, float tMax )
+    { vec4 acc = vec4( 0. );
+    if ( dot( rd.xz, rd.xz ) < 1e-8 ) return acc;             // straight down: no plane is crossed
+    vec2 O = ro.xz + rd.xz*t0, E = ro.xz + rd.xz*tMax;
+    // the turning direction comes from the cross product, not from the two angles: a ray that
+    // passes close to the axis turns by almost half a turn, and the angles alone cannot tell which way
+    float sg = O.x*rd.z - O.y*rd.x < 0. ? -1. : 1.,
+          a0 = atan( O.y, O.x )/tau,
+          da = sg*fract( sg*( atan( E.y, E.x )/tau - a0 ) ),
+          k0 = floor( a0*SECTORS ) - sg,                      // one extra sector at each end
+          n  = abs( floor( ( a0 + da )*SECTORS ) - floor( a0*SECTORS ) ) + 3.;
+    for ( int i = 0; i < MAX_CROSS; i++ )
+        { if ( float( i ) >= n ) break;
+        for ( int l = 0; l < LAYERS; l++ )
+            sparkCurve( ro, rd, px, t0, tMax, uint( l ), k0 + sg*float( i ), acc ); }
+    return acc; }
+
+// the ray's stretch inside the paraboloid every curve stays under (fastest launch's safety
+// parabola y = v^2/2g - g r^2/2v^2, padded by a core's reach); x > y = no stretch. sp = the burn's
+// launch speed factor now: the curve table gives it to every spark in the air, so the envelope
+// shrinks with a weak burn (a peak-sized one cost 6 ms at the start of a burn)
+vec2 envelope( vec3 ro, vec3 rd, float sp )
+    { float v2 = ( VH_MAX*VH_MAX + VV_MAX*VV_MAX )*sp*sp, c = GRAV/( 2.*v2 ),
+          ym = v2/( 2.*GRAV ) + 6.*sparkR;
+    float A = c*dot( rd.xz, rd.xz ), B = 2.*c*dot( ro.xz, rd.xz ) + rd.y,
+          C = c*dot( ro.xz, ro.xz ) + ro.y - ym;
+    if ( A < 1e-6 ) return rd.y > 0. ? vec2( -1e9, -C/B ) : vec2( -C/B, 1e9 );
+    float D = B*B - 4.*A*C;
+    if ( D < 0. ) return vec2( 1., -1. );
+    D = sqrt( D );
+    return vec2( -B - D, -B + D )/( 2.*A ); }
+
+// the band the hops and embers stay in: up to the highest hop over the floor, out to the farthest
+// rest -- bounds from the option ranges (HOP_STRETCH carries the hops beyond the paraboloid)
+// (with the burn's launch speed factor now, sp, as the envelope)
+vec2 groundBand( vec3 ro, vec3 rd, float sp )
+    { float vv = VV_MAX*sp*( 1. + SCATTER_V ), vh = VH_MAX*sp*( 1. + SCATTER_V ), vy = sqrt( vv*vv - 2.*GRAV*FLOOR ),
+            bandY = FLOOR + eHI*eHI*vy*vy/( 2.*GRAV ) + .1,
+            bandR = vh*( vv + vy )/GRAV + HOP_STRETCH*2.*vy*vh*eHI*fHI/( GRAV*( 1. - eHI*fHI ) ) + SKID + .1; vec2 s = rd.y < -1e-6 ? vec2( ( bandY - ro.y )/rd.y, 1e9 ) : rd.y > 1e-6 ? vec2( -1e9, ( bandY - ro.y )/rd.y )
+             : ro.y <= bandY ? vec2( -1e9, 1e9 ) : vec2( 1., -1. );
+    float A = dot( rd.xz, rd.xz ), B = dot( ro.xz, rd.xz ), C = dot( ro.xz, ro.xz ) - bandR*bandR, D = B*B - A*C;
+    if ( A < 1e-8 ) return C <= 0. ? s : vec2( 1., -1. );
+    if ( D < 0. ) return vec2( 1., -1. );
+    D = sqrt( D );
+    return vec2( max( s.x, ( -B - D )/A ), min( s.y, ( -B + D )/A ) ); }
+
+/// sdStar -- iq's 2D star with n points
+float sdStar( vec2 p, float r, int n, float m )
+    { float an = 3.14159265359/float( n ), en = 3.14159265359/m;
+    vec2 acs = vec2( cos( an ), sin( an ) ), ecs = vec2( cos( en ), sin( en ) );
+    float bn = mod( atan( p.x, p.y ), 2.*an ) - an;
+    p = length( p )*vec2( cos( bn ), abs( sin( bn ) ) );
+    p -= r*acs;
+    p += ecs*clamp( -dot( p, ecs ), 0., r*acs.y/ecs.y );
+    return length( p )*sign( p.x ); }
+
+/// the fountains: a paper frustum, radius r0 at the ground to r1 at its top at y = 0 (a cylinder for
+/// r0 = r1), closed by a clay cap with the nozzle: |xz|^2 = R(y)^2, R linear in y -- a quadratic in t
+// nearest hit t (1e9 = none), normal, part: 0 the paper, 1 the clay cap, 2 the nozzle
+float fountain( vec3 ro, vec3 rd, float r0, float r1, out vec3 n, out int part )
+    { float t = 1e9, s = ( r1 - r0 )/CASE_H,                  // R(y) = r0 + s ( y - GROUND )
+            R0 = r0 + s*( ro.y - GROUND );                    // R at the ray's origin
+    part = 0; n = vec3( 0., 1., 0. );
+    float A = dot( rd.xz, rd.xz ) - s*s*rd.y*rd.y,
+          B = dot( ro.xz, rd.xz ) - s*rd.y*R0,
+          C = dot( ro.xz, ro.xz ) - R0*R0,
+          D = B*B - A*C;
+    if ( D > 0. && abs( A ) > 1e-8 )
+        { D = sqrt( D );
+        vec2 tt = vec2( -B - D, -B + D )/A;
+        tt = A < 0. ? tt.yx : tt;                             // ascending
+        for ( int i = 0; i < 2; i++ )
+            { float ti = i == 0 ? tt.x : tt.y, y = ro.y + rd.y*ti;
+            if ( ti > 0. && y > GROUND && y < 0. && r0 + s*( y - GROUND ) > 0. ) { t = ti; break; } } }
+    if ( t < 1e9 ) { vec3 P = ro + rd*t; n = normalize( vec3( P.x, -s*( r0 + s*( P.y - GROUND ) ), P.z ) ); }
+    if ( rd.y < 0. )
+        { float tl = -ro.y/rd.y;                              // the cap, at y = 0
+        vec3 P = ro + rd*tl;
+        float r = length( P.xz );
+        if ( tl > 0. && tl < t && r < r1 ) { t = tl; n = vec3( 0., 1., 0. ); part = r < NOZZLE_R ? 2 : 1; } }
+    return t; }
+
+// the printed paper of fountain type (AA over one pixel; fw = a pixel's size there): paper with three
+// spiral stripes, a band with stars round the middle, rims at the top and the bottom -- 0 red, yellow,
+// blue with gold stars; 1 blue, silver, white with red stars; 2 green, black, yellow with green stars
+vec3 wrapper( vec3 P, float fw, float type )
+    { vec3 paper = vec3( .5, .04, .03 ), stripe = vec3( .8, .55, .05 ), band = vec3( .03, .06, .35 ),
+           star = vec3( .9, .7, .15 ), rim = vec3( .85, .8, .65 );
+    if ( type > .5 && type < 1.5 )
+        { paper = vec3( .03, .07, .38 ); stripe = vec3( .7, .7, .75 ); band = vec3( .85 ); star = vec3( .6, .05, .05 ); rim = vec3( .7, .7, .75 ); }
+    else if ( type > 1.5 )
+        { paper = vec3( .03, .28, .07 ); stripe = vec3( .04 ); band = vec3( .9, .75, .1 ); star = vec3( .04, .3, .07 ); rim = vec3( .04 ); }
+    float r = max( length( P.xz ), 1e-3 ), a = atan( P.z, P.x )/tau, h = ( P.y - GROUND )/CASE_H,
+          da = fw/( tau*r ), dh = fw/CASE_H,                  // a pixel in turns / in heights
+          s  = fract( a*3. + h*1.5 ), ds = length( vec2( 3.*da, 1.5*dh ) ),
+          dS = s >= .8 ? min( s - .8, 1. - s ) : -min( .8 - s, s );   // into the stripe (stripe units)
+    vec3 c = mix( paper, stripe, clamp( dS/ds + .5, 0., 1. ) );
+    float dB = .17 - abs( h - .55 );                          // into the band (heights)
+    vec2 q = vec2( ( fract( a*10. ) - .5 )*tau*r/10., ( h - .55 )*CASE_H );   // a star's cell, world units
+    c = mix( c, mix( band, star, clamp( -sdStar( q, .022, 5, 3. )/fw + .5, 0., 1. ) ), clamp( dB/dh + .5, 0., 1. ) );
+    float dR = .06 - min( h, 1. - h );                        // into a rim (heights)
+    return mix( c, rim, clamp( dR/dh + .5, 0., 1. ) ); }
+
+void mainImage( out vec4 O, in vec2 U )
+    {
+#if HALF_RES
+    // the lower left quarter holds the frame at half resolution: texel U stands for the 2 x 2 pixels
+    // around 2U; the rest stays black (the Image never reads it)
+    if ( U.x > ceil( iResolution.x*.5 ) || U.y > ceil( iResolution.y*.5 ) ) { O = vec4( 0. ); return; }
+    U *= 2.;
+#endif
+    vec2 uv = dragN( U );
+    vec3 ro, fw, up;
+    float yaw, pitch, dist, ty, foc, dim;
+    shot( iTime, yaw, pitch, dist, ty, foc, dim );
+    orbit( mouse(), yaw, pitch, dist, ty, ro, fw, up );
+    vec3 rt = cross( fw, up ),
+         rd = normalize( uv.x*rt + uv.y*up + foc*fw );
+    float px = 1./( foc*min( iResolution.x, iResolution.y ) );   // a pixel's angle
+#if HALF_RES
+    px *= 2.;                                                 // a texel here is 2 pixels: cores at least 0.6 of it
+#endif
+
+    // night sky
+    vec3 col = mix( vec3( .012, .008, .01 ), vec3( .002, .004, .012 ), clamp( rd.y*2., 0., 1. ) );
+
+    // the fountain and the ground, lit by the burn (its strength now; out between two burns)
+    float uN, bN, tyN;                                        // the fountain standing now (swapped in the dark)
+    burnAt( T, bN, uN, tyN );
+    float flame = burnRate( uN )*mix( .6, 1.3, burnW( uN ) );
+    vec2 rr = tyN < .5 ? vec2( CASE_R0, CASE_R1 ) : tyN < 1.5 ? vec2( .11 ) : vec2( .2, .06 );
+    vec3 n; int part;
+    float tOp = fountain( ro, rd, rr.x, rr.y, n, part ), tG = rd.y < 0. ? ( GROUND - ro.y )/rd.y : 1e9;
+    if ( tG < tOp ) { tOp = tG; n = vec3( 0., 1., 0. ); part = 3; }
+    if ( tOp < 1e8 )
+        { vec3 P = ro + rd*tOp, lv = vec3( 0., .4, 0. ) - P;  // the fountain's light, from above the vent
+        float l2 = dot( lv, lv ),
+              li = 1.4*flame*( 1. + .15*sin( T*23. )*sin( T*7. ) );   // flickers
+        vec3 alb = part == 0 ? wrapper( P, px*tOp, tyN ) : part == 1 ? vec3( .32, .28, .22 ) : vec3( .7 );
+        // the jet's light from above the vent, plus the whole cloud of sparks as a dome over it (it lights
+        // the paper's sides, which the point above the vent only grazes), fading with the distance
+        vec3 c = .05*alb*( max( dot( n, lv ), 0. )/( l2*sqrt( l2 ) )*li*vec3( 1., .42, .12 ) + vec3( .02, .03, .06 )
+                         + 3.*flame*( .5 + .5*n.y )/( 1. + dot( P, P ) )*vec3( 1., .6, .3 ) );
+        if ( part == 2 ) c = vec3( 3.5, 1.1, .25 )*( .2 + flame );   // the nozzle glows
+        col = mix( col, c, exp( -.02*tOp ) ); }
+
+    // the flame over the nozzle: a glow 1/( eps + 4 d^2 ) at its closest approach, as much of it as lies
+    // in front of what the ray hits -- the integral along the ray is an arctan (closed form), so the
+    // fountain's own body cuts it off smoothly instead of at a hard line
+    { vec3 V = vec3( 0., .05, 0. );
+    float tc = dot( V - ro, rd ), b = length( ro + rd*tc - V ), q = sqrt( .004 + 4.*b*b ),
+          share = ( atan( 2.*( min( tOp, 1e4 ) - tc )/q ) - atan( -2.*tc/q ) )/pi;
+    col += flame*vec3( 1., .5, .15 )*.02/( q*q )*share; }
+
+    // sparks: the sector planes the ray crosses inside the envelope, in front of the fountain
+    float sNow = burnSpeed( uN );                             // every spark in the air flies with it
+    vec2 env = envelope( ro, rd, sNow );
+#if BOUNCES + EMBERS > 0
+    vec2 gb = groundBand( ro, rd, sNow );
+    if ( gb.x < gb.y ) env = env.x < env.y ? vec2( min( env.x, gb.x ), max( env.y, gb.y ) ) : gb;
+#endif
+#ifdef REF_ALL_SLOTS
+    env = vec2( 0., 1e9 );                                    // the reference: the whole ray, no envelope
+#endif
+    float t0 = max( env.x, 0. ), t1 = min( env.y, tOp );
+    vec4 sp = t0 < t1 ? sparks( ro, rd, px, t0, t1 ) : vec4( 0. );
+
+    O = vec4( col + sp.rgb, sp.a );                         // .a: the flashes (Buffer C); the cuts' dip: Image
+}//aladiN

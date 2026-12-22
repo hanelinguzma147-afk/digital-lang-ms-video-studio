@@ -1,0 +1,130 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --studio-bg: #090b0f;
+  --studio-sidebar: #0d1016;
+  --studio-surface: #12161f;
+  --studio-surface-2: #171c27;
+  --studio-border: #232a38;
+  --studio-border-strong: #323c50;
+  --studio-text: #edf1f7;
+  --studio-muted: #8b96a9;
+  --studio-teal: #2dd4bf;
+  --studio-teal-dim: rgba(45, 212, 191, 0.14);
+  --studio-blue: #38bdf8;
+  --studio-blue-dim: rgba(56, 189, 248, 0.14);
+  --studio-danger: #f87171;
+  font-family: "DM Sans", system-ui, -apple-system, sans-serif;
+  color-scheme: dark;
+}
+
+.font-display {
+  font-family: "Plus Jakarta Sans", "DM Sans", system-ui, sans-serif;
+}
+
+.font-mono-tabular {
+  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Custom studio scrollbars */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #2c3547 transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: #2c3547;
+  border-radius: 999px;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: #3d4a63;
+}
+
+/* Clean range inputs */
+input[type="range"].studio-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 4px;
+  background: #252d3c;
+  border-radius: 999px;
+  outline: none;
+}
+
+input[type="range"].studio-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 13px;
+  height: 13px;
+  border-radius: 999px;
+  background: #2dd4bf;
+  border: 2px solid #090b0f;
+  cursor: pointer;
+  transition: transform 0.15s ease;
+}
+
+input[type="range"].studio-slider::-webkit-slider-thumb:hover {
+  transform: scale(1.18);
+}
+
+input[type="range"].studio-slider::-moz-range-thumb {
+  width: 13px;
+  height: 13px;
+  border-radius: 999px;
+  background: #2dd4bf;
+  border: 2px solid #090b0f;
+  cursor: pointer;
+}
+
+/* Official Google Sign-In button polish inside dark studio */
+.gsi-material-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  background: #ffffff;
+  color: #1f1f1f;
+  border: 1px solid #dadce0;
+  border-radius: 10px;
+  padding: 10px 18px;
+  font-family: "DM Sans", system-ui, sans-serif;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.15s ease, box-shadow 0.15s ease, transform 0.12s ease;
+}
+
+.gsi-material-button:hover:not(:disabled) {
+  background: #f5f7fa;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.28);
+}
+
+.gsi-material-button:disabled {
+  opacity: 0.65;
+  cursor: not-allowed;
+}
+
+.gsi-material-button-icon {
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

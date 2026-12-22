@@ -1,0 +1,948 @@
+
+// ===========================================================================
+//   W I P E O U T - a modern tribute to the Psygnosis Amiga classic
+//
+//   A single "Image" pass. No texture, no buffer.
+//   - very long procedural circuit, with climbs, dives and banking
+//   - tunnels, gantries, support pylons
+//   - anti-grav craft modelled as an SDF, raymarched with the scenery
+//   - specular reflections (second bounce) on the deck and the hull
+//   - volumetric glow accumulated along the rays (neon, thrusters)
+//   - blue boost pads: speed is integrated analytically
+//
+//   Hold the mouse or use the arrow keys to steer.
+//
+// Nota: Claude Opus 5.5 has been heavily used here.
+// ===========================================================================
+
+// ------------------------------------------------------------- settings ---
+const int   STEPS = 260, RSTEPS = 80;          // primary / reflected ray steps
+const float TMAX  = 950.0, RTMAX = 170.0;      // ray reach
+const float HW    = 6.6;                       // deck half-width
+const float V0 = 138.0, BST = 210.0;           // cruise speed, boost gain (u/s)
+const float TAU = 0.95, TPAD = 4.0;            // decay constant, pad period (s)
+const float PADL = 38.0;                       // length of one blue pad (u)
+const float AHEAD = 21.0, SHIPS = 1.30;        // camera->craft distance, craft scale
+
+const float CS = 26.0;       // city cell size
+const vec3  SUN = vec3(-0.3000, 0.2000, 0.9300);   // already normalised
+
+const vec3 FEI_Y = vec3(0.94,0.78,0.06);    // FEISAR yellow
+const vec3 FEI_C = vec3(0.10,0.62,0.88);    // FEISAR cyan
+
+// key colours
+const vec3 NEON_L = vec3(0.10, 0.62, 1.00);   // left barrier
+const vec3 NEON_R = vec3(1.00, 0.13, 0.46);   // right barrier
+const vec3 PADC   = vec3(0.16, 0.66, 1.00);   // boost pad
+
+// -------------------------------------------------------------- globals ---
+vec2  gQ;          // track-local coords from the last map()
+vec3  gGlow;       // accumulated volumetric glow
+vec3  gShipPos;    // craft position in world space
+mat3  gShipRot;    // craft frame (columns: right, up, forward)
+float gBoost;      // 0..1, current boost intensity
+
+// ---------------------------------------------------------------- tools ---
+mat2 rot(float a){ float c=cos(a), s=sin(a); return mat2(c,s,-s,c); }
+float hash21(vec2 p){ return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453123); }
+float hashc(vec2 p){                       // sine-free hash, for the city
+    vec3 q = fract(vec3(p.xyx)*0.1031);
+    q += dot(q, q.yzx + 33.33);
+    return fract((q.x+q.y)*q.z);
+}
+float vnoise(vec2 p){
+    vec2 i=floor(p), f=fract(p); f=f*f*(3.0-2.0*f);
+    float a=hash21(i), b=hash21(i+vec2(1,0)), c=hash21(i+vec2(0,1)), d=hash21(i+vec2(1,1));
+    return mix(mix(a,b,f.x), mix(c,d,f.x), f.y);
+}
+float fbm(vec2 p){
+    float s=0.0, a=0.5;
+    for(int i=0;i<5;i++){ s+=a*vnoise(p); p=p*2.03+vec2(1.7,-3.1); a*=0.5; }
+    return s;
+}
+float sband(float x, float a, float b, float w){
+    w=max(w,1e-4); return smoothstep(a-w,a+w,x)-smoothstep(b-w,b+w,x);
+}
+float smin(float a, float b, float k){
+    float h=clamp(0.5+0.5*(b-a)/k, 0.0, 1.0);
+    return mix(b,a,h)-k*h*(1.0-h);
+}
+float sdBox2(vec2 p, vec2 b){ vec2 d=abs(p)-b; return min(max(d.x,d.y),0.0)+length(max(d,0.0)); }
+float sdRBox(vec3 p, vec3 b, float r){
+    vec3 d=abs(p)-b; return length(max(d,0.0))+min(max(d.x,max(d.y,d.z)),0.0)-r;
+}
+float sdEll(vec3 p, vec3 r){
+    float k0=length(p/r), k1=length(p/(r*r));
+    return 0.85*k0*(k0-1.0)/max(k1,1e-5);
+}
+float sdCap(vec3 p, vec3 a, vec3 b, float r){
+    vec3 pa=p-a, ba=b-a;
+    return length(pa-ba*clamp(dot(pa,ba)/dot(ba,ba),0.0,1.0))-r;
+}
+// signed distance to interval [a,b] of a period (negative inside)
+float zGate(float z, float per, float a, float b){
+    float zz = mod(z, per);
+    return max(a-zz, zz-b);
+}
+
+// ------------------------------------------------------ 5x6 bitmap font ---
+const uint FONT[40] = uint[40](
+    0x1d19d72eu, 0x1c4210c4u, 0x3e22222eu, 0x1d183a0fu, 0x11f4a988u,
+    0x1d183c3fu, 0x1d17844cu, 0x0842221fu, 0x1d18ba2eu, 0x0c887a2eu,
+    0x231fc62eu, 0x1f18be2fu, 0x1d10862eu, 0x1f18c62fu, 0x3e10bc3fu,
+    0x0210bc3fu, 0x1d18f42eu, 0x2318fe31u, 0x1c42108eu, 0x0c94211cu,
+    0x22949d31u, 0x3e108421u, 0x2318d771u, 0x231cd671u, 0x1d18c62eu,
+    0x0217c62fu, 0x2c9ac62eu, 0x2297c62fu, 0x1f08383eu, 0x0842109fu,
+    0x1d18c631u, 0x08a8c631u, 0x23bac631u, 0x22a21151u, 0x08421151u,
+    0x3e22221fu, 0x00400080u, 0x08000000u, 0x02221110u, 0x00000000u
+);
+float glyphPx(vec2 uv, uint g){
+    if(uv.x<0.0||uv.x>1.0||uv.y<0.0||uv.y>1.0) return 0.0;
+    ivec2 c = ivec2(floor(uv*vec2(5.0,6.0)));
+    return float((g >> uint(c.x + (5-c.y)*5)) & 1u);
+}
+float drawText(vec2 c, uvec2 w, int n){
+    if(c.y<0.0||c.y>1.0) return 0.0;
+    int i = int(floor(c.x));
+    if(i<0||i>=n) return 0.0;
+    uint word = (i<5) ? w.x : w.y;
+    int code = int((word >> uint((i - (i<5?0:5))*6)) & 63u);
+    return glyphPx(vec2(fract(c.x)*1.2, c.y), FONT[code]);
+}
+float drawNum(vec2 c, int v, int nd){
+    if(c.y<0.0||c.y>1.0) return 0.0;
+    int i = int(floor(c.x));
+    if(i<0||i>=nd) return 0.0;
+    int dv=1; for(int k=0;k<nd-1-i;k++) dv*=10;
+    return glyphPx(vec2(fract(c.x)*1.2, c.y), FONT[(v/dv)%10]);
+}
+float drawGlyph(vec2 c, int code){ return glyphPx(vec2(c.x*1.2, c.y), FONT[code]); }
+
+// ------------------------------------------------------------ the track ---
+// Track centreline: a sum of sines. Low frequencies give the long sweeps
+// and the long climbs, high frequencies the tight sequences.
+vec2 trackPos(float z){
+    return vec2(60.0*sin(z*0.000331+2.1) + 22.0*sin(z*0.00131) + 11.0*sin(z*0.00327+1.7)
+              +  5.0*sin(z*0.00910-0.4)  +  2.2*sin(z*0.02130+2.2),
+                55.0*sin(z*0.000267+0.4) + 34.0*sin(z*0.00110+0.9) + 16.0*sin(z*0.00310+2.4)
+              +  7.0*sin(z*0.00820-1.2)  +  3.0*sin(z*0.01900+0.3));
+}
+vec2 trackTan(float z){
+    return vec2(0.019860*cos(z*0.000331+2.1) + 0.028820*cos(z*0.00131) + 0.035970*cos(z*0.00327+1.7)
+              + 0.045500*cos(z*0.00910-0.4)  + 0.046860*cos(z*0.02130+2.2),
+                0.014685*cos(z*0.000267+0.4) + 0.037400*cos(z*0.00110+0.9) + 0.049600*cos(z*0.00310+2.4)
+              + 0.057400*cos(z*0.00820-1.2)  + 0.057000*cos(z*0.01900+0.3));
+}
+float trackBank(float z){
+    float xpp = -(6.574e-6*sin(z*0.000331+2.1) + 3.775e-5*sin(z*0.00131)
+                + 1.176e-4*sin(z*0.00327+1.7) + 4.141e-4*sin(z*0.00910-0.4)
+                + 9.983e-4*sin(z*0.02130+2.2));
+    return clamp(-xpp*250.0, -0.62, 0.62);
+}
+
+// Ground height. The valley floor tracks the circuit 62 u below; ridges only
+// rise well off to the side (the test uses the sample's own z, so it is
+// locally exact), which makes it impossible for them to cross the layout.
+float terrainH(vec2 w, vec2 c){
+    float amp = smoothstep(30.0, 150.0, abs(w.x - c.x));
+    float h = c.y - 62.0 - 16.0*sin(w.y*0.00061);
+    h += 7.0*sin(w.x*0.0173+1.1)*sin(w.y*0.0141-0.7);        // valley floor
+    h += amp*( 46.0*(1.0-abs(sin(w.x*0.0083+1.3)*sin(w.y*0.0067-0.4)))
+             + 20.0*(1.0-abs(sin(w.x*0.0201-2.1)*sin(w.y*0.0179+1.7)))
+             +  9.0*(1.0-abs(sin(w.x*0.0431+0.6)*sin(w.y*0.0398-1.2))) );
+    return h;
+}
+
+const float LAPLEN = 16200.0;       // lap length (units)
+float tunnelMask(float z){          // 1 = inside a tunnel
+    float a = smoothstep(5.0,-5.0, zGate(z, 5300.0, 1200.0, 1950.0));
+    float b = smoothstep(5.0,-5.0, zGate(z, 8900.0, 5600.0, 6120.0));
+    return max(a,b);
+}
+// boost pads: exact period derived from integrating v(t)
+float padPeriod(){ return V0*TPAD + BST*TAU*(1.0-exp(-TPAD/TAU)); }   // ~499 u
+float padLocal(float z){ return mod(z - AHEAD + 4.0, padPeriod()); }  // 0..P
+float padMask(float z){ return step(padLocal(z), PADL); }
+
+// position and speed: v(t) = V0 + BST*exp(-u/TAU) integrated piecewise
+float zOfT(float t){
+    float n = floor(t/TPAD), u = t - n*TPAD;
+    return n*padPeriod() + V0*u + BST*TAU*(1.0-exp(-u/TAU));
+}
+float vOfT(float t){ return V0 + BST*exp(-mod(t,TPAD)/TAU); }
+
+// ---------------------------------------------------------------- craft ---
+// Anti-grav dart: the hull is an intersection of half-spaces, hence crisp
+// edges and a tapered nose, instead of blended primitives.
+// Local frame: +x right, +y up, +z forward. Length 5.4 u, span 3.4 u.
+float pl(vec3 p, vec3 n, float d){ return dot(p,n) - d; }
+
+float sdShip(vec3 p){
+    float bound = length(p - vec3(0.0,0.05,0.55)) - 2.95;
+    if(bound > 0.30) return bound;                   // bounding sphere: early out
+    vec3 q = vec3(abs(p.x), p.y, p.z);
+
+    // Top and bottom planes meet at z=3.30: the nose tip is born from their
+    // intersection, it is not modelled.
+    vec3 nUp = vec3(0.0, 0.99860, 0.05293);  float dUp = 0.17475;
+    vec3 nDn = vec3(0.0,-0.99955, 0.02999);  float dDn = 0.09996;
+
+    // --- nose blade: very swept leading edge (0 -> 0.42 over 2.7 u)
+    float nose = pl(q, vec3(0.98811,0.0,0.15370), 0.50721);
+    nose = max(nose, pl(q, nUp, dUp));
+    nose = max(nose, pl(q, nDn, dDn));
+    nose = max(nose, 0.55 - p.z);
+
+    // --- rear delta body: flares out to 0.98 half-width
+    float body = pl(q, vec3(0.96624,0.0,0.25766), 0.56042);
+    body = max(body, pl(q, nUp, dUp));
+    body = max(body, pl(q, nDn, dDn));
+    body = max(body, p.z - 0.65);
+    body = max(body, -p.z - 1.60);
+    body = max(body, q.x - 0.98);
+    float d = min(nose, body);
+
+    // --- dorsal fairing: the back is not a plate, it has volume
+    d = smin(d, sdEll(p - vec3(0.0, 0.02, 0.55), vec3(0.38, 0.21, 2.05)), 0.20);
+
+    // --- nacelles: inboard (+-0.44) and long, so they do not read as wheels
+    float nac = max(sdCap(q, vec3(0.44,-0.04, 0.35), vec3(0.44,-0.04,-1.93), 0.165),
+                    -p.z - 1.95);
+    nac = min(nac, max(sdCap(q, vec3(0.44,-0.04,-1.74), vec3(0.44,-0.04,-1.62), 0.192),
+                       -p.z - 1.95));                       // collar ring
+    d = smin(d, nac, 0.10);
+
+    // --- low canopy, blended into the fairing
+    d = smin(d, sdEll(p - vec3(0.0, 0.225, 0.98), vec3(0.21, 0.125, 0.64)), 0.06);
+    // --- dorsal intake, discreet
+    d = min(d, sdRBox(p - vec3(0.0, 0.215,-0.45), vec3(0.15, 0.042, 0.40), 0.032));
+    // --- vertical fins on the nacelles (readable from three-quarter rear)
+    d = min(d, sdRBox(q - vec3(0.44, 0.235,-1.25), vec3(0.028, 0.215, 0.34), 0.022));
+    // --- wingtip plates angled downwards
+    vec3 w = q - vec3(0.88,-0.045,-1.05);
+    w.xy = mat2(0.766,-0.643, 0.643,0.766) * w.xy;
+    d = min(d, sdRBox(w, vec3(0.026, 0.26, 0.44), 0.022));
+
+    // --- nozzles carved out
+    d = max(d, -sdCap(q, vec3(0.44,-0.04,-1.75), vec3(0.44,-0.04,-2.02), 0.108));
+    return d;
+}
+
+// ------------------------------------------------------------ the scene ---
+const float M_ROAD = 1.0, M_RAIL = 2.0, M_ARCH = 3.0, M_PYL  = 4.0;
+const float M_TUN  = 5.0, M_SHIP = 6.0, M_TERR = 7.0, M_CITY = 8.0;
+
+vec2 map(vec3 p){
+    float z  = p.z;
+    vec2  c  = trackPos(z);
+    vec2  q  = rot(-trackBank(z)) * (p.xy - c);
+    gQ = q;
+    float ax = abs(q.x);
+
+    // deck + keel
+    float d = sdBox2(vec2(q.x, q.y+0.42), vec2(HW, 0.42)) - 0.06;
+    d = min(d, sdBox2(vec2(q.x, q.y+1.35), vec2(HW-1.6, 0.60)) - 0.16);
+    vec2 res = vec2(d, M_ROAD);
+
+    // barriers + light masts
+    float rail = sdBox2(vec2(ax-(HW+0.42), q.y-0.40), vec2(0.42,0.46)) - 0.10;
+    float pz   = abs(mod(z+7.0, 14.0) - 7.0);
+    rail = min(rail, max(sdBox2(vec2(ax-(HW+0.80), q.y-2.10), vec2(0.075,1.75))-0.035, pz-0.10));
+    rail = min(rail, max(sdBox2(vec2(ax-(HW+0.40), q.y-3.70), vec2(0.42,0.085))-0.05, pz-0.20));
+    if(rail < res.x) res = vec2(rail, M_RAIL);
+
+    // gantries + sign, every 240 u
+    float az = abs(mod(z+60.0, 240.0) - 120.0);
+    float arch = max(abs(sdBox2(vec2(q.x, q.y-4.3), vec2(HW+2.1, 5.6))) - 0.50, az-1.7);
+    arch = min(arch, max(sdBox2(vec2(q.x, q.y-11.5), vec2(5.4,1.10))-0.10, az-0.65));
+    if(arch < res.x) res = vec2(arch, M_ARCH);
+
+    // support pylons every 48 u
+    float py = abs(mod(z+24.0, 48.0) - 24.0);
+    float pylon = max(sdBox2(vec2(ax-2.9, q.y+21.0), vec2(0.65,19.7)), py-1.0);
+    pylon = min(pylon, max(sdBox2(vec2(q.x, q.y+3.1), vec2(3.9,0.32)), py-0.8));
+    if(pylon < res.x) res = vec2(pylon, M_PYL);
+
+    // tunnels: annular shells clipped by an exact interval in z
+    vec2 tq = vec2(q.x, q.y-0.4);
+    float tun = max(max(abs(length(tq)-12.0)-0.70, 0.9-q.y),
+                    zGate(z, 5300.0, 1200.0, 1950.0));
+    tun = min(tun, max(max(abs(length(tq)-10.2)-0.60, 0.9-q.y),
+                    zGate(z, 8900.0, 5600.0, 6120.0)));
+    if(tun < res.x) res = vec2(tun, M_TUN);
+
+    // --- terrain: valley below the track, ridges in the distance ----------
+    float hgt  = terrainH(p.xz, c);
+    float terr = (p.y - hgt) * 0.40;                 // Lipschitz margin
+    if(terr < res.x) res = vec2(terr, M_TERR);
+
+    // --- night city in the valley ----------------------------------------
+    // Lateral band: nothing in the track corridor, towers beyond, thinning out.
+    vec2  cid = floor(p.xz/CS);
+    vec2  lp  = p.xz - (cid+0.5)*CS;
+    float r1 = hashc(cid), r2 = hashc(cid+31.7), r3 = hashc(cid+57.3);
+    float dx = abs(p.x - c.x);
+    float band = smoothstep(20.0, 48.0, dx)*(1.0 - smoothstep(95.0, 210.0, dx));
+    float H = (5.0 + 46.0*r1*r1)*step(0.30, r3)*band;
+    vec3  hb = vec3(0.23+0.07*r2, H*0.5, 0.23+0.07*r1)*vec3(CS,1.0,CS);
+    float bld = sdRBox(vec3(lp.x, p.y-(hgt+H*0.5), lp.y), hb, 0.0);
+    float city = min(bld, 0.5*CS - max(abs(lp.x),abs(lp.y)) + 0.15*CS);
+    if(city < res.x) res = vec2(city, M_CITY);
+
+    // craft
+    float sh = sdShip((p - gShipPos)*gShipRot / SHIPS) * SHIPS;
+    if(sh < res.x) res = vec2(sh, M_SHIP);
+
+    res.x *= 0.80;    // Lipschitz margin (extrusion along a curve)
+    return res;
+}
+
+vec3 calcNormal(vec3 p, float t){
+    vec2 e = vec2(1.0,-1.0)*0.0013*max(t,1.0);
+    return normalize(e.xyy*map(p+e.xyy).x + e.yyx*map(p+e.yyx).x +
+                     e.yxy*map(p+e.yxy).x + e.xxx*map(p+e.xxx).x);
+}
+
+// ------------------------------------------------------------- marching ---
+// returns (distance, material); accumulates volumetric glow when asked
+vec2 trace(vec3 ro, vec3 rd, float tmax, int maxi, bool glow){
+    float t = 0.05, id = -1.0;
+    vec2 h = vec2(1e9, -1.0);
+    for(int i=0;i<220;i++){
+        if(i >= maxi) break;
+        vec3 p = ro + rd*t;
+        h = map(p);
+        float jetR = 1e9;                  // distance to the flame axis
+        if(glow){
+            float w = min(h.x, 8.0);
+            // barrier neon
+            float dr = length(vec2(abs(gQ.x)-(HW+0.80), gQ.y-3.70));
+            gGlow += mix(NEON_L, NEON_R, step(0.0,gQ.x))*exp(-dr*0.42)*w*0.011;
+            // blue centreline lights
+            float la = smoothstep(1.3, 0.0,
+                       length(vec2(gQ.x, max(abs(mod(p.z+5.0,10.0)-5.0)-0.55, 0.0))));
+            gGlow += vec3(0.20,0.62,1.15)*la*exp(-max(gQ.y,0.0)*1.3)*w*0.022;
+            // blue sheet over the boost pads
+            float pm = padMask(p.z)*smoothstep(HW*0.95, HW*0.35, abs(gQ.x));
+            gGlow += PADC*pm*exp(-max(gQ.y,0.0)*0.85)*w*0.055;
+            // --- thruster flame ---------------------------------------
+            // A column, not a plume: it barely widens, its edge is crisp
+            // (exp(-u^4) profile rather than gaussian), it carries marked
+            // shock diamonds and dies out sharply at the end.
+            vec3 rel = p - gShipPos;
+            if(dot(rel,rel) < 1300.0){
+                vec3 sp = rel*gShipRot / SHIPS;
+                float jz  = -(sp.z + 2.00);                   // 0 at the nozzle exit
+                float len = 12.0 + 10.0*gBoost;
+                if(jz > -0.30 && jz < len){
+                    // Reversed cone: wide at the nozzle, tapering fast, then a
+                    // thin trail whose intensity decays five times slower.
+                    float rad = 0.042 + 0.30*exp(-jz*1.0);
+                    float rr  = length(vec2(abs(sp.x)-0.44, sp.y+0.04));
+                    jetR = rr;
+                    float u = rr/rad;
+                    float shape = exp(-u*u*2.0);              // light inside the cone
+                    float edge  = smoothstep(1.25, 0.80, u);  // readable cone wall
+                    float atten = exp(-jz*0.20);              // long decay
+                    float pulse  = 0.88 + 0.12*sin(iTime*26.0 - jz*3.0);
+                    vec3 jc = mix(vec3(3.4,2.4,1.25), vec3(1.55,0.38,0.05),
+                                  clamp(jz*0.22, 0.0, 1.0));
+                    float near = smoothstep(1.5, 5.5, t);     // fade out near the eye
+                    gGlow += jc*shape*edge*atten*pulse*w*near*(0.95+1.9*gBoost);
+                    // mouth glow, on the nozzle itself
+                    gGlow += vec3(1.70,0.72,0.18)*exp(-u*u*0.9)*exp(-jz*2.2)
+                             *w*near*(0.25+0.40*gBoost);
+                }
+            }
+        }
+        if(h.x < 0.0016*t){ id = h.y; break; }
+        float stp = h.x;
+        if(glow){
+            // thin column: coarse steps would skip it and make it flicker
+            if(jetR < 1.2) stp = min(stp, mix(0.16, 0.50, smoothstep(0.15, 1.2, jetR)));
+            else{
+                vec3 jr = p - gShipPos + gShipRot[2]*4.0;
+                if(dot(jr,jr) < 49.0) stp = min(stp, 0.50);
+            }
+        }
+        t += stp;
+        if(t > tmax) break;
+    }
+    // Budget exhausted while grazing a surface (3 deg needs 80 steps, 1.5 deg
+    // needs 160): without this the ray would exit "no hit", be shaded as sky,
+    // and sky() looking down returns the dark horizon -> isolated black pixels.
+    if(id < 0.0 && t <= tmax && h.x < 2.0) id = h.y;
+    return vec2(t, id);
+}
+
+// --------------------------------------------------------------- sky -----
+vec3 sky(vec3 rd){
+    float h = rd.y;
+    vec3 sun = SUN;
+
+    vec3 zen = vec3(0.008,0.014,0.040);
+    vec3 hor = vec3(0.075,0.060,0.115);
+    vec3 col = mix(hor, zen, smoothstep(-0.02, 0.45, h));
+
+    float sd = max(dot(rd, sun), 0.0);
+    col += vec3(0.60,0.26,0.10)*pow(sd, 5.0)*0.16;               // city light pollution
+    col += vec3(0.55,0.62,0.85)*pow(sd, 60.0)*0.25;              // moon halo
+    col += vec3(2.40,2.55,2.80)*smoothstep(0.99955,0.99985,sd);  // moon disc
+
+    // stretched cloud bands
+    float ang = atan(rd.x, rd.z);
+    float cl = fbm(vec2(ang*2.6, h*9.0 - 1.5));
+    cl = smoothstep(0.50, 0.88, cl)*smoothstep(0.42, 0.02, abs(h-0.14));
+    col = mix(col, mix(vec3(0.09,0.06,0.13), vec3(0.95,0.48,0.28), pow(sd,3.0)), cl*0.55);
+
+    // stars: fine cells, tiny points
+    vec2 suv = vec2(ang, h*1.9)*320.0;
+    float hs = hash21(floor(suv));
+    col += step(0.962,hs)*smoothstep(0.11,0.01,length(fract(suv)-0.5))
+         * smoothstep(0.02,0.35,h)*vec3(0.78,0.86,1.0)*1.8;
+
+    // planet, opposite the moon
+    vec3 md = normalize(vec3(0.72,0.30,-0.62));
+    float a = acos(clamp(dot(rd,md),-1.0,1.0));
+    vec3 pd = normalize(rd - md*dot(rd,md));
+    float lam = clamp(dot(pd, normalize(vec3(-0.9,0.1,0.4)))*1.1+0.35, 0.0, 1.0);
+    col = mix(col, mix(vec3(0.05,0.04,0.09), vec3(0.50,0.30,0.34), lam)
+              *(0.75+0.25*fbm(vec2(a*26.0, dot(pd.xy,vec2(11.0,7.0))))), smoothstep(0.101,0.097,a));
+
+    // far ridges, heavily faded (the city owns the horizon)
+    float ridge = 0.050*fbm(vec2(ang*1.9, 0.0)) - 0.042;
+    float m = smoothstep(ridge+0.006, ridge-0.006, h);
+    col = mix(col, vec3(0.065,0.052,0.090)*(0.7+0.7*pow(sd,4.0)), m*0.45);
+    col += vec3(0.42,0.20,0.26)*exp(-abs(h)*20.0)*0.18;          // horizon haze
+    return col;
+}
+
+// -------------------------------------------------------- materials ------
+struct Surf { vec3 alb; vec3 emi; float rough; float refl; vec3 nrm; };
+
+// deck relief, for bump mapping
+// Deck relief: grooves only. A noisy bump gets amplified by the specular lobe.
+float deckRelief(float x, float z){
+    float h = -0.55*smoothstep(0.34,0.0, abs(mod(z,6.0)-3.0));
+    h -= 0.45*smoothstep(0.20,0.0, abs(abs(x)-HW*0.44));
+    h -= 0.45*smoothstep(0.20,0.0, abs(abs(x)-HW*0.80));
+    return h;
+}
+
+Surf matRoad(vec3 p, vec2 q, vec3 n, vec3 rgt, vec3 fwd, float pw, float fw){
+    Surf s;
+    float z = p.z, u = q.x/HW, au = abs(u);
+
+    // asphalt
+    vec3 base = vec3(0.092,0.098,0.118);
+    float det = exp(-fw*0.85);                     // ~6 u patterns (slab joints)
+    float dtL = exp(-fw*0.35);                     // ~14 u patterns (dashes)
+    base = mix(base, vec3(0.125,0.132,0.152), smoothstep(0.55,0.95,au));   // worn edges
+    float line = smoothstep(0.55,0.0,abs(au-0.30));                        // racing line
+    base *= 1.0 - 0.10*line;
+
+    // UNIFORM: as a noise field it swung the specular exponent (15 to 41) and
+    // the reflection blur in soft patches -> blotches crawling over the deck
+    s.rough = 0.30 + 0.12*smoothstep(0.6,1.0,au);
+    s.emi = vec3(0.0);
+
+    // joints, slabs
+    float aw = pw*1.4;
+    float seam = smoothstep(0.30+fw*0.5, 0.10, abs(mod(z,6.0)-3.0));
+    base *= 1.0 - 0.55*seam*det;
+    base *= 1.0 - 0.40*smoothstep(0.18,0.05, abs(au-0.44))*det;
+    base *= 1.0 - 0.40*smoothstep(0.18,0.05, abs(au-0.80))*det;
+
+    // lit edge strip + kerb
+    base = mix(base, vec3(0.30,0.32,0.36), sband(au,0.86,0.965,aw)*0.9);
+    s.emi += sband(au,0.968,0.997,aw)*vec3(0.85,0.93,1.10)*2.2;
+
+    // --- blue centreline lights, recessed into the deck ------------------
+    float lz = abs(mod(z + 5.0, 10.0) - 5.0);
+    float dl = length(vec2(q.x, max(lz - 0.55, 0.0)));        // capsule
+    float core = smoothstep(0.24 + fw*0.35, 0.09, dl);
+    float halo = smoothstep(1.10 + fw*0.60, 0.18, dl);
+    float pulse = mix(1.0, 0.72 + 0.28*sin(z*0.55 - iTime*9.0), dtL);
+    base = mix(base, vec3(0.020,0.030,0.055), core*0.85);     // dark housing
+    s.emi += (core*3.6 + halo*0.70)*pulse*vec3(0.22,0.70,1.35);
+
+    // ---- blue boost zones ------------------------------------------------
+    float pl = padLocal(z);
+    float pad = sband(pl, 0.0, PADL, pw*1.6)*smoothstep(0.93,0.80,au);
+    if(pad > 0.001){
+        float detP = dtL;                           // detail fades with distance
+        float chevron = smoothstep(0.55,0.20, abs(fract((z + abs(q.x)*0.62)*0.28 - iTime*3.2)-0.5)*2.0);
+        chevron = mix(0.45, chevron, detP);
+        float grid = mix(0.5, smoothstep(0.85,0.35, abs(fract(q.x*0.5)-0.5)*2.0), detP);
+        vec3 glowc = PADC*(0.9 + 3.0*chevron) + vec3(0.08,0.28,0.48)*grid;
+        float head = smoothstep(2.5,0.0,pl) + smoothstep(2.5,0.0,PADL-pl);   // entry edge
+        base = mix(base, vec3(0.055,0.105,0.185), pad);
+        s.emi += pad*(glowc*1.15 + vec3(0.5,0.8,1.15)*head*2.2);
+        s.rough = mix(s.rough, 0.10, pad);
+    }
+
+    // start line chequer
+    float fin = sband(mod(z, LAPLEN), 0.0, 4.0, pw*1.6);
+    float chk = mix(0.5, mod(floor(q.x*1.2) + floor(z*0.7), 2.0), det);
+    base = mix(base, vec3(chk)*0.75+0.04, fin);
+
+    // bump
+    float e = 0.16;
+    float h0 = deckRelief(q.x, z);
+    float hx = deckRelief(q.x+e, z) - h0;
+    float hz = deckRelief(q.x, z+e) - h0;
+    s.nrm = normalize(n - (rgt*hx + fwd*hz)*0.15*exp(-fw*1.20)); // fades with distance
+
+    s.alb  = base;
+    s.refl = 0.45 - 0.22*smoothstep(0.3,0.8,s.rough);
+    return s;
+}
+
+Surf matRail(vec3 p, vec2 q, vec3 n, float pw, float fw){
+    Surf s; s.nrm = n;
+    float z = p.z, ax = abs(q.x);
+    vec3 col = vec3(0.145,0.155,0.180);
+    col *= 1.0 + 0.12*(vnoise(vec2(z*0.9, q.y*2.0))-0.5)*exp(-fw*1.4);
+    float dR = exp(-fw*1.10);
+    col *= 1.0 - 0.45*smoothstep(1.34,1.48, abs(mod(z,3.0)-1.5))*dR;
+
+    // sponsor panels
+    float seg = floor(z/12.0);
+    float hh = hash21(vec2(seg, 3.0));
+    vec3 spon = 0.5+0.5*cos(6.2831*hh + vec3(0.0,2.1,4.2));
+    float pan = sband(q.y, 0.18, 0.72, pw)*step(0.55,hh)*step(abs(mod(z,12.0)-6.0), 4.2);
+    col = mix(col, spon*0.30, pan);
+
+    // hazard stripes
+    float hazard = mix(0.5, step(fract((z + q.y*2.6)*0.20), 0.5), dR);
+    col = mix(col, mix(vec3(0.52,0.06,0.08), vec3(0.70,0.72,0.78), hazard),
+              sband(q.y,0.05,0.18,pw)*0.9);
+
+    // crest neon: running light
+    vec3 neon = (q.x>0.0) ? NEON_R : NEON_L;
+    float chase = 0.55 + 0.45*sin(z*0.22 - iTime*14.0);
+    s.emi  = sband(q.y, 0.74, 0.90, pw)*neon*(2.2+1.4*chase);
+    s.emi += sband(q.y, 2.15, 2.55, pw)*step(abs(mod(z+6.0,12.0)-6.0), 0.30)*neon*4.0;
+    s.alb = col; s.rough = 0.35; s.refl = 0.35;
+    return s;
+}
+
+Surf matArch(vec3 p, vec2 q, vec3 n, float pw){
+    Surf s; s.nrm = n;
+    vec3 col = vec3(0.130,0.140,0.165)*(0.85+0.3*vnoise(q*3.0));
+    s.emi = vec3(0.0);
+    // lamp row under the top beam
+    float cell = floor(q.x*0.8);
+    s.emi += smoothstep(0.42,0.12, abs(fract(q.x*0.8)-0.5))*step(9.3, q.y)
+           * step(0.42, fract(iTime*1.7 + cell*0.08))*vec3(1.0,0.62,0.14)*4.0;
+    // light panel
+    float sgn = sband(q.y, 10.5, 12.5, pw)*sband(abs(q.x), 0.0, 5.3, pw);
+    float bars = smoothstep(0.55,0.15, abs(fract(q.x*0.45 + iTime*0.35)-0.5)*2.0);
+    s.emi += sgn*mix(vec3(0.08,0.40,0.85), vec3(1.0,0.75,0.25), bars)*2.6;
+    // uprights: vertical tubes
+    s.emi += smoothstep(0.30,0.0,abs(abs(q.x)-(HW+1.75)))*sband(q.y,0.3,8.6,0.06)
+           * vec3(0.12,0.65,1.0)*1.8;
+    s.alb = col; s.rough = 0.42; s.refl = 0.25;
+    return s;
+}
+
+Surf matTunnel(vec3 p, vec2 q, vec3 n, float pw){
+    Surf s; s.nrm = n;
+    vec2 tq = vec2(q.x, q.y-0.4);
+    float a = atan(tq.x, tq.y);            // angle around the axis
+    float r = length(tq);
+    vec3 col = vec3(0.048,0.052,0.066)*(0.75+0.5*vnoise(vec2(a*9.0, p.z*1.4)));
+    // ribs
+    float rib = smoothstep(0.36,0.12, abs(mod(p.z,8.0)-4.0));
+    col *= 1.0 - 0.45*rib;
+    col = mix(col, vec3(0.09,0.10,0.13), rib*0.5);
+    // side light strips
+    float strip = smoothstep(0.09,0.0, abs(abs(a)-1.05)) + smoothstep(0.07,0.0, abs(abs(a)-0.42));
+    float run = 0.55+0.45*sin(p.z*0.55 - iTime*22.0);
+    s.emi = strip*mix(vec3(0.25,0.70,1.0), vec3(0.9,0.35,0.9), step(0.0,q.x))*(1.6+1.6*run);
+    s.emi += rib*step(0.5, fract(p.z/8.0 - iTime*0.6))*vec3(0.15,0.45,0.9)*0.5;
+    s.alb = col; s.rough = 0.30 + 0.25*rib; s.refl = 0.45;
+    return s;
+}
+
+Surf matShip(vec3 p, vec3 n, float pw){
+    Surf s;
+    vec3 q = (p - gShipPos)*gShipRot / SHIPS;
+    vec3 aq = vec3(abs(q.x), q.y, q.z);
+    s.nrm = n; s.emi = vec3(0.0);
+
+    vec3 col = vec3(0.84,0.86,0.90);                          // base white
+    // central yellow field, flaring towards the rear
+    float w1 = 0.18 + 0.44*smoothstep(1.7,-1.4,q.z);
+    col = mix(col, FEI_Y, smoothstep(0.09,0.0, aq.x - w1)*0.92);
+    // cyan flank stripe
+    col = mix(col, FEI_C, smoothstep(0.09,0.0, abs(aq.x - (w1+0.22)) - 0.09)*0.88);
+    // cyan nose tip
+    col = mix(col, FEI_C, smoothstep(2.10,2.95,q.z)*0.90);
+    // dark belly + flank pinstripe
+    col = mix(col, vec3(0.07,0.08,0.10), smoothstep(-0.02,-0.10,q.y));
+    col = mix(col, vec3(0.04,0.05,0.06), smoothstep(0.022,0.0,abs(q.y-0.010))*0.70);
+    // fine panel grooves
+    col *= 1.0 - 0.22*smoothstep(0.015,0.0, abs(mod(q.z*0.8+0.5,1.0)-0.5)-0.485);
+
+    s.rough = 0.13; s.refl = 0.32;
+
+    // --- nacelles: matt black body, yellow collar
+    float rn = length(vec2(aq.x-0.44, q.y+0.04));
+    float nacm = smoothstep(0.205,0.165,rn)*smoothstep(-0.30,-0.42,q.z);
+    col = mix(col, vec3(0.055,0.062,0.075)*(0.8+0.4*step(0.5,fract(q.z*3.2))), nacm);
+    col = mix(col, FEI_Y, nacm*smoothstep(0.10,0.0,abs(q.z+1.68))*0.85);
+    s.rough = mix(s.rough, 0.35, nacm);
+
+    // --- black dorsal spine
+    float spn = smoothstep(0.04,0.0, sdRBox(q - vec3(0.0,0.30,-0.45), vec3(0.15,0.055,0.40), 0.04));
+    col = mix(col, vec3(0.05,0.055,0.065), spn*0.9);
+
+    // --- canopy: very dark glass, black surround
+    float ckd = sdEll(q - vec3(0.0,0.225,0.98), vec3(0.225,0.140,0.66));
+    float ck = smoothstep(0.040,0.0, ckd)*step(0.175, q.y);
+    col *= 1.0 - 0.70*smoothstep(0.075,0.035, abs(ckd));
+    col = mix(col, vec3(0.012,0.032,0.048), ck);
+    s.rough = mix(s.rough, 0.035, ck);
+    s.refl  = mix(s.refl, 1.00, ck);
+    s.emi  += ck*vec3(0.06,0.24,0.34)*0.30;
+
+    // --- nozzles: black surround, plasma core
+    float nz = length(vec2(aq.x-0.44, q.y+0.04));
+    float mouth = smoothstep(-1.72,-1.90, q.z);
+    col *= 1.0 - 0.85*smoothstep(0.170,0.115,nz)*mouth;
+    s.alb = col;
+    s.emi += smoothstep(0.068,0.024,nz)*mouth
+           * mix(vec3(2.00,0.90,0.26), vec3(2.8,2.3,1.6), gBoost)*(1.2+3.0*gBoost);
+    s.emi += smoothstep(0.092,0.068,nz)*mouth*vec3(0.85,0.34,0.09)*0.7;
+
+    // --- anti-grav strips under the hull
+    float bg = smoothstep(0.05,0.0, abs(aq.x-0.45))*smoothstep(-0.13,-0.22,q.y)
+             * sband(q.z,-1.4,1.9,0.05);
+    s.emi += bg*vec3(0.20,0.75,1.0)*(1.5+0.7*sin(iTime*9.0+q.z*3.0));
+    // --- position lights
+    s.emi += smoothstep(0.055,0.0,length(aq - vec3(0.96,0.06,-1.35)))*vec3(1.0,0.22,0.08)*7.0;
+    s.emi += smoothstep(0.045,0.0,length(aq - vec3(0.05,0.00,3.15)))*vec3(0.3,0.9,1.0)*5.0;
+    return s;
+}
+
+Surf matTerr(vec3 p, vec3 n, vec2 tc, float pw){
+    Surf s; s.nrm = n;
+    float slope = clamp(n.y, 0.0, 1.0);
+    float alt   = p.y - tc.y;                       // height relative to the track
+
+    vec3 rock = mix(vec3(0.088,0.074,0.100), vec3(0.168,0.138,0.154), slope);
+    rock *= 0.72 + 0.56*fbm(p.xz*0.019);
+    rock *= 0.85 + 0.30*fbm(p.xz*0.085)*exp(-pw*0.35);        // grain, faded with distance
+    // rock strata
+    rock *= 1.0 - 0.18*smoothstep(0.35,0.0,abs(fract(p.y*0.055)-0.5)-0.42);
+    // snow on gentle slopes at altitude
+    float snow = smoothstep(0.58,0.86,slope)*smoothstep(-8.0, 26.0, alt);
+    vec3 col = mix(rock, vec3(0.50,0.52,0.60), snow*0.88);
+    // pale scree at the foot of the cliffs
+    col = mix(col, vec3(0.045,0.040,0.046), smoothstep(0.30,0.05,slope)*0.5);
+
+    s.alb = col;
+    s.emi = vec3(0.0);
+    s.rough = mix(0.80, 0.55, snow);
+    s.refl  = 0.05;
+    return s;
+}
+
+Surf matCity(vec3 p, vec3 n, vec2 tc, float pw){
+    Surf s; s.nrm = n;
+    vec2 cid = floor(p.xz/CS);
+    float r1 = hashc(cid);
+    float up = smoothstep(0.55,0.92,abs(n.y));
+
+    vec3 col = mix(vec3(0.020,0.022,0.030), vec3(0.042,0.038,0.040), r1);
+    // window grid on vertical facades
+    vec2 uv = (abs(n.x) > abs(n.z)) ? vec2(p.z,p.y) : vec2(p.x,p.y);
+    vec2 w  = vec2(uv.x/2.7, uv.y/3.6);
+    vec2 wi = floor(w), wf = fract(w);
+    float pane = step(0.16,wf.x)*step(wf.x,0.84)*step(0.24,wf.y)*step(wf.y,0.82);
+    float on   = step(0.42, hashc(wi + cid*17.0));
+    vec3  wc   = mix(vec3(1.00,0.72,0.34), vec3(0.62,0.80,1.00),
+                     step(0.66, hashc(wi + cid*7.0 + 3.1)));
+    // past one window per pixel, replace the detail by its average
+    float det = exp(-pw*0.55);
+    vec3 winAvg = vec3(0.90,0.66,0.38)*0.55*(1.0-up);
+    s.emi = mix(winAvg, wc*pane*on*(1.0-up)*(1.1+1.4*hashc(wi + cid*5.0)), det);
+    col = mix(col, vec3(0.008,0.010,0.016), pane*(1.0-on)*(1.0-up)*0.8*det);
+    col = mix(col, vec3(0.030,0.032,0.036), up);
+    s.alb = col; s.rough = 0.42; s.refl = 0.16;
+    return s;
+}
+
+// ------------------------------------------------------------- lighting ---
+vec3 shadeSurf(vec3 p, vec3 rd, vec3 n, float id, float t, float pw,
+               out vec3 nrm, out float refl, out float rough, out vec3 emiOut)
+{
+    vec2 tc = trackPos(p.z);
+    float bk = trackBank(p.z);
+    vec2 q = rot(-bk)*(p.xy - tc);
+    vec2 tan2 = trackTan(p.z);
+    vec3 fwd = normalize(vec3(tan2, 1.0));
+    vec3 rgt = normalize(vec3(cos(bk), sin(bk), 0.0));
+
+    Surf s;
+    // Pixel footprint MEASURED ON THE SURFACE: x25 at 5 deg grazing. Without
+    // it, periodic patterns drop below the pixel and speckle.
+    float fw = min(pw/max(dot(n,-rd), 0.045), 60.0);
+    if     (id == M_ROAD) s = matRoad(p, q, n, rgt, fwd, pw, fw);
+    else if(id == M_RAIL) s = matRail(p, q, n, pw, fw);
+    else if(id == M_ARCH) s = matArch(p, q, n, pw);
+    else if(id == M_TUN ) s = matTunnel(p, q, n, pw);
+    else if(id == M_SHIP) s = matShip(p, n, pw);
+    else if(id == M_TERR) s = matTerr(p, n, tc, pw);
+    else if(id == M_CITY) s = matCity(p, n, tc, pw);
+    else {
+        s.alb = vec3(0.042,0.046,0.058)*(0.7+0.5*fbm(p.xy*0.7+p.z*0.25));
+        s.emi = vec3(0.0); s.rough = 0.55; s.refl = 0.12; s.nrm = n;
+    }
+    nrm = s.nrm; refl = s.refl; rough = s.rough;
+
+    vec3 sun = SUN;
+    float tun = tunnelMask(p.z);
+    vec3 v = -rd;
+
+    // hemispheric ambient, darkened inside tunnels
+    float up = 0.5 + 0.5*s.nrm.y;
+    // cool sky-dome ambient; the directional key light carries the contrast
+    vec3 amb = mix(vec3(0.075,0.095,0.165), vec3(0.045,0.055,0.095), tun);
+    vec3 col = s.alb*amb*(0.35 + 0.65*up);
+
+    // grazing key light (backlight) + tunnel attenuation
+    float dif = max(dot(s.nrm, sun), 0.0);
+    vec3 keyCol = (id == M_SHIP) ? vec3(0.80,0.88,1.15) : vec3(0.62,0.70,1.00);
+    col += s.alb*keyCol*dif*((id == M_SHIP) ? 0.85 : 0.70)*(1.0-0.85*tun);
+
+    // barrier neon fill: coloured light from the sides
+    float side = clamp(q.x/HW, -1.0, 1.0);
+    vec3 neonFill = mix(NEON_L, NEON_R, 0.5+0.5*side)
+                  * (0.10 + 0.22*smoothstep(1.6,0.2,abs(abs(q.x)-HW)));
+    col += s.alb*neonFill*(0.6+0.4*up);
+
+    // boost pad sheet: lights whatever sits just above it
+    float pad = padMask(p.z)*exp(-max(q.y,0.0)*0.45);
+    col += s.alb*PADC*pad*0.55;
+
+    // craft thrusters
+    vec3 ld = (gShipPos - gShipRot[2]*(1.3 + 2.8*gBoost)) - p;
+    float dd = length(ld); ld /= max(dd,1e-3);
+    float att = 1.0/(1.0 + dd*dd*0.012);
+    vec3 eng = mix(vec3(1.35,0.58,0.17), vec3(1.15,1.00,0.82), gBoost)*(2.4+7.0*gBoost);
+    float engK = (id == M_SHIP) ? 0.20 : 1.0;      // no self-lighting from its own exhaust
+    col += s.alb*max(dot(s.nrm,ld),0.0)*att*eng*engK;
+
+    // Specular, on a near-geometric normal: with an exponent near 22 the bump
+    // noise would turn into golden speckle. The bump stays on the diffuse.
+    vec3 sn = normalize(mix(n, s.nrm, 0.35));
+    float sh = 2.0/max(s.rough*s.rough, 1e-3);
+    vec3 hv = normalize(ld + v);
+    col += eng*pow(max(dot(sn,hv),0.0), sh)*att*(1.0-s.rough)*0.55*engK;
+    vec3 hs = normalize(sun + v);
+    col += vec3(1.4,0.7,0.35)*pow(max(dot(sn,hs),0.0), sh)*(1.0-s.rough)*0.55*(1.0-0.9*tun);
+
+    emiOut = s.emi;
+    return col;
+}
+
+// ---------------------------------------------------------- rendering ----
+vec3 renderRay(vec3 ro, vec3 rd, float pw0){
+    vec2 h = trace(ro, rd, TMAX, STEPS, true);
+    float t = h.x, id = h.y;
+    if(id < 0.0) return sky(rd) + gGlow;
+
+    vec3 p = ro + rd*t;
+    vec3 n = calcNormal(p, t);
+    float pw = max(pw0*t, 0.004);
+
+    vec3 nrm, emi; float refl, rough;
+    vec3 col = shadeSurf(p, rd, n, id, t, pw, nrm, refl, rough, emi);
+
+    if(refl > 0.05 && rough < 0.55){
+        // the bumped normal is for lighting, not for the mirror: otherwise the
+        // joints flip the reflection between sky and deck in patches
+        vec3 rn = normalize(mix(n, nrm, 0.30));
+        vec3 rr = reflect(rd, rn);
+        rr = normalize(rr + (vec3(hash21(p.xy*13.0), hash21(p.yz*17.0), hash21(p.zx*19.0))-0.5)*rough*rough*0.18);
+        float rdn = dot(rr, n);
+
+        // Too grazing a reflected ray runs parallel to the deck, exhausts its
+        // budget and flips between hit and sky pixel to pixel (the dotted light
+        // masts). Above the threshold we trace it, below we take analytic sky.
+        bool traceIt = rdn > 0.12;
+
+        vec3 rcol;
+        if(traceIt){
+            vec3 rro = p + n*max(0.10, 0.030*t);   // > hit tolerance
+            vec2 rh = trace(rro, rr, RTMAX, RSTEPS, false);
+            if(rh.y < 0.0) rcol = sky(rr);
+            else{
+                vec3 rp = rro + rr*rh.x;
+                vec3 rnn = calcNormal(rp, rh.x);
+                vec3 d1, remi; float d2, d3;
+                rcol = shadeSurf(rp, rr, rnn, rh.y, rh.x, pw, d1, d2, d3, remi) + remi;
+                // blur by roughness and distance: neon punches through, dark does not
+                float blur = clamp(rough*1.6 + rh.x*0.016, 0.0, 0.86);
+                rcol = mix(rcol, sky(rr), max(blur, 1.0-exp(-rh.x*0.012)));
+            }
+        }else{
+            float blur = clamp(rough*1.6, 0.0, 0.80);
+            rcol = mix(sky(rr), sky(normalize(rn + rr*0.15)), blur);   // widened lobe
+        }
+        // floor: a reflection cannot darken the surface below ~75%
+        rcol = max(rcol, col*0.45);
+        // pure Fresnel: mirror at grazing incidence, almost nothing head-on
+        float fre = 0.04 + 0.96*pow(1.0-max(dot(rn,-rd),0.0), 5.0);
+        col = mix(col, rcol, clamp(refl*(0.05 + 0.95*fre), 0.0, 0.70));
+    }
+
+    col += emi;
+
+    // aerial fog
+    // High exponent: clear up close, saturating abruptly far away - that is
+    // what buys visible depth AND an invisible far clip.
+    float fog = 1.0 - exp(-pow(max(t,0.0)*0.00273, 2.8));
+    vec3 fogCol = sky(rd)*0.85 + vec3(0.30,0.17,0.09)*smoothstep(0.06,-0.30,rd.y)*0.85;
+    col = mix(col, fogCol, fog);
+    return col + gGlow;
+}
+
+// --------------------------------------------------------------- HUD -----
+vec3 hudRamp(float f){
+    vec3 a = mix(vec3(0.10,0.45,1.00), vec3(0.15,0.95,0.85), smoothstep(0.00,0.35,f));
+    vec3 b = mix(a,                    vec3(0.45,1.00,0.25), smoothstep(0.30,0.58,f));
+    vec3 c = mix(vec3(1.00,0.80,0.10), vec3(1.00,0.22,0.06), smoothstep(0.80,1.00,f));
+    return mix(b, c, smoothstep(0.55,0.85,f));
+}
+void put(inout vec3 col, float m, vec3 tint){ col = mix(col, tint, clamp(m,0.0,1.0)); }
+
+// italic cell coordinates for one HUD item
+vec2 hudCell(vec2 s, vec2 pos, float h, vec2 off){
+    vec2 c = (s - pos - off)/h;
+    c.x -= c.y*0.26;
+    return c;
+}
+void drawHud(inout vec3 col, vec2 s, float asp, float kph, float lvl, float boost){
+    float L = -0.5*asp, R = 0.5*asp;
+    vec3 orange = vec3(1.00,0.55,0.10), white = vec3(0.92,0.96,1.00), cyan = vec3(0.25,0.80,1.0);
+
+    float tt = iTime;
+    int mn = int(mod(tt/60.0,10.0)), sc = int(mod(tt,60.0)), tn = int(mod(tt*10.0,10.0));
+    int lap = int(mod(floor(zOfT(tt)/LAPLEN), 9.0)) + 1;
+
+    // pass 0 lays a drop shadow, pass 1 the ink
+    for(int pass=0; pass<2; pass++){
+        vec2 off = (pass==0 ? vec2(0.004,-0.004) : vec2(0.0));
+        vec3 tA = (pass==0 ? vec3(0.0) : orange);
+        vec3 tW = (pass==0 ? vec3(0.0) : white);
+        vec3 tC = (pass==0 ? vec3(0.0) : cyan);
+
+        vec2 c = hudCell(s, vec2(L+0.030,-0.462), 0.050, off);          // lap timer
+        put(col, drawNum(c,mn,1) + drawGlyph(c-vec2(1.05,0.0),36)
+               + drawNum(c-vec2(1.55,0.0),sc,2) + drawGlyph(c-vec2(3.60,0.0),37)
+               + drawNum(c-vec2(4.05,0.0),tn,1), tA);
+
+        c = hudCell(s, vec2(L+0.030, 0.430), 0.026, off);               // LAP
+        put(col, drawText(c, uvec2(0x279d9295u,0x279e79e7u),3), tC);
+        c = hudCell(s, vec2(L+0.030, 0.368), 0.042, off);
+        put(col, drawNum(c,lap,1)+drawGlyph(c-vec2(1.15,0.0),38)+drawNum(c-vec2(1.95,0.0),9,1), tA);
+        c = hudCell(s, vec2(R-0.120, 0.430), 0.026, off);               // POS
+        put(col, drawText(c, uvec2(0x279dc619u,0x279e79e7u),3), tC);
+        c = hudCell(s, vec2(R-0.120, 0.368), 0.042, off);
+        put(col, drawNum(c,1,1), tA);
+
+        c = hudCell(s, vec2(R-0.335,-0.368), 0.056, off);               // speed
+        put(col, drawNum(c, int(kph), 4), tW);
+        c = hudCell(s, vec2(R-0.105,-0.360), 0.024, off);               // KPH
+        put(col, drawText(c, uvec2(0x279d1654u,0x279e79e7u),3), tC);
+    }
+
+    // thrust bar, 22 skewed segments
+    vec2 bp = s - vec2(R-0.340,-0.452); bp.x -= bp.y*0.40;
+    const float BW = 0.330, BH = 0.030;
+    if(bp.x>-0.010 && bp.x<BW+0.010 && bp.y>-0.008 && bp.y<BH+0.008){
+        float in0 = step(0.0,bp.x)*step(bp.x,BW)*step(0.0,bp.y)*step(bp.y,BH);
+        col = mix(col, vec3(0.55,0.62,0.72), (1.0-in0)*0.55);
+        float fi = bp.x/BW;
+        float gap = smoothstep(0.10,0.30, abs(fract(fi*22.0)-0.5)*2.0);
+        col = mix(col, hudRamp(floor(fi*22.0)/21.0)*(step(fi,lvl)*1.5+0.10)*gap + 0.01, in0);
+    }
+    // boost indicator
+    if(boost > 0.04){
+        vec2 c7 = hudCell(s, vec2(R-0.335,-0.300), 0.030, vec2(0.0));
+        put(col, drawText(c7, uvec2(0x1d71860bu,0x279e79e7u), 5)      // BOOST
+                 *smoothstep(0.02,0.25,boost)*(0.55+0.45*sin(iTime*26.0)),
+            mix(vec3(0.3,0.8,1.0), vec3(1.0), boost));
+    }
+}
+
+// ------------------------------------------------------------ main ---------
+float steerOf(float z){ return 0.55*sin(z*0.00127) + 0.30*sin(z*0.00065+1.1) + 0.18*sin(z*0.0042); }
+
+vec3 aces(vec3 x){
+    return clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14), 0.0, 1.0);
+}
+
+void mainImage(out vec4 fragColor, in vec2 fragCoord){
+    vec2  fc  = fragCoord;
+    float asp = iResolution.x/iResolution.y;
+
+    float tm   = iTime;
+    float camZ = zOfT(tm);
+    float spd  = vOfT(tm);
+    gBoost = clamp((spd - V0)/BST, 0.0, 1.0);
+
+    // steering
+    float st0, st1;
+    if(iMouse.z > 0.001){ st0 = clamp((iMouse.x/iResolution.x-0.5)*2.4,-1.0,1.0); st1 = st0; }
+    else { st0 = steerOf(camZ); st1 = steerOf(camZ + 9.0); }
+    float lat  = st0*(HW-2.6);
+    float dlat = (st1-st0)*(HW-2.6);
+
+    // ---- craft frame -------------------------------------------------------
+    float shZ = camZ + AHEAD;
+    vec2  shC = trackPos(shZ);
+    float shB = trackBank(shZ);
+    vec3  fwd = normalize(vec3(trackTan(shZ), 1.0));
+    vec3  rg0 = normalize(cross(vec3(0.0,1.0,0.0), fwd));
+    vec3  up0 = cross(fwd, rg0);
+    float roll = shB + clamp(dlat*1.5, -0.5, 0.5);
+    vec3  rgt = rg0*cos(roll) + up0*sin(roll);
+    vec3  upv = up0*cos(roll) - rg0*sin(roll);
+    float hover = 1.05 + 0.05*sin(tm*3.7) + 0.03*sin(tm*8.9) + 0.10*gBoost;
+    gShipPos = vec3(shC, shZ) + rgt*(st1*(HW-2.6)) + upv*hover;
+    gShipRot = mat3(rgt, upv, fwd);
+
+    // ---- camera ------------------------------------------------------------
+    float camBank = trackBank(camZ);
+    // drops inside tunnels: the small tube's inner radius is only 9.6 u
+    float camH = 7.60 - 1.40*tunnelMask(camZ);
+    vec3 ro = vec3(trackPos(camZ) + rot(camBank)*vec2(lat, camH), camZ);
+    ro += vec3(sin(tm*57.0), sin(tm*43.0+2.0), 0.0)*(0.012 + 0.10*gBoost);
+    vec3 ta = gShipPos + upv*0.20 + fwd*14.0;
+
+    float camRoll = camBank*0.80 + clamp(dlat*0.8,-0.4,0.4);
+    vec3 cw = normalize(ta - ro);
+    vec3 cu = normalize(cross(vec3(sin(camRoll), cos(camRoll), 0.0), cw));
+    vec3 cv = cross(cw, cu);
+    float foc = 1.85 - 0.42*gBoost;
+
+    float pw0 = 2.0/(iResolution.y*foc);
+    vec2  s   = (fc - 0.5*iResolution.xy)/iResolution.y;
+    gGlow = vec3(0.0);
+    vec3 col = renderRay(ro, normalize(s.x*cu + s.y*cv + foc*cw), pw0);
+
+    // ---- post --------------------------------------------------------------
+    col *= 1.0 - 0.42*dot(s,s);                                 // vignette
+    col.r *= 1.0 + 0.05*dot(s,s);  col.b *= 1.0 - 0.04*dot(s,s);// chromatic fringe
+    col = aces(col*0.95);
+    col = pow(col, vec3(0.95));
+    col += (hash21(fc + tm)-0.5)*0.022;                         // grain
+
+    drawHud(col, s, asp, spd*3.0, clamp((spd-V0*0.55)/(V0*0.45+BST),0.0,1.0), gBoost);
+
+    fragColor = vec4(clamp(col,0.0,1.0), 1.0);
+}

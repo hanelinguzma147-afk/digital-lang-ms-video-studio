@@ -1,0 +1,6 @@
+{
+  "name": "DIGITAL LANG MS VIDEO STUDIO",
+  "description": "Estudio profesional de edición de vídeo multipista con recorte real, efectos WebGL, exportación WebM, herramientas IA y conexión a Google Workspace.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
